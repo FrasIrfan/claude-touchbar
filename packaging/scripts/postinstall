@@ -1,0 +1,28 @@
+#!/bin/bash
+# Runs as root after the app is copied. Connects the app to Claude Code for the
+# person who is logged in, then opens it for them.
+APP="/Applications/Claude Touchbar.app"
+
+# If another copy of the app was in the way when the install started, macOS
+# puts the new one in a side folder such as "Claude Touchbar-1.localized".
+# Move it to where it belongs.
+if [ ! -d "$APP" ]; then
+  for placed in "/Applications/Claude Touchbar"*.localized/"Claude Touchbar.app"; do
+    if [ -d "$placed" ]; then
+      mv "$placed" "$APP"
+      rm -rf "$(dirname "$placed")"
+      break
+    fi
+  done
+fi
+[ -d "$APP" ] || { echo "Claude Touchbar.app not found after install" >&2; exit 0; }
+
+USER_NAME=$(stat -f %Su /dev/console)
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "root" ] || [ "$USER_NAME" = "loginwindow" ]; then
+  exit 0
+fi
+USER_ID=$(id -u "$USER_NAME")
+
+sudo -u "$USER_NAME" -H "$APP/Contents/MacOS/ClaudeTouchbar" --install-hooks || true
+launchctl asuser "$USER_ID" sudo -u "$USER_NAME" /usr/bin/open "$APP" || true
+exit 0

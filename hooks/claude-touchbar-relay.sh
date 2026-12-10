@@ -14,7 +14,19 @@ IFS= read -r -d '' INPUT
 # Drop trailing newlines and spaces, as $(cat) would.
 INPUT="${INPUT%"${INPUT##*[![:space:]]}"}"
 
-[ -S "$SOCKET" ] || exit 0
+# Start the app in the background when a Claude session starts and it
+# isn't running, then hand it this event once it's listening. Detached, so
+# the session never waits for it.
+start_app() {
+  case "$INPUT" in *'"SessionStart"'*) ;; *) return ;; esac
+  (
+    /usr/bin/open -g -b com.frasirfan.claudetouchbar || exit 0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      sleep 0.25
+      printf '%s' "$INPUT" | /usr/bin/nc -U -w 1 "$SOCKET" 2>/dev/null && exit 0
+    done
+  ) </dev/null >/dev/null 2>&1 &
+}
 
 if [ "${INPUT: -1}" = "}" ]; then
   EXTRA=""
@@ -46,5 +58,8 @@ if [ "${INPUT: -1}" = "}" ]; then
   INPUT="${INPUT%\}}$EXTRA}"
 fi
 
-printf '%s' "$INPUT" | /usr/bin/nc -U -w 1 "$SOCKET" 2>/dev/null
+# No app listening (not running, or a socket left behind): start it.
+if [ ! -S "$SOCKET" ] || ! printf '%s' "$INPUT" | /usr/bin/nc -U -w 1 "$SOCKET" 2>/dev/null; then
+  start_app
+fi
 exit 0

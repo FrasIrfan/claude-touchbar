@@ -53,6 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var t3Title: String?
     private var t3Subagents = 0
     private var t3UsageSeen: [AgentKind: PlanUsage] = [:]
+    /// The session that just started: shown until you switch apps.
+    private var preferredSession: String?
     /// What Terminal's selected tab runs, when Terminal is front.
     private var terminalTab: TerminalForeground.Process_?
     private var terminalCommand: String? { terminalTab?.name }
@@ -261,6 +263,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         s.updated = Date()
         sessions[id] = s
+        // A new session takes the bar, whatever app is in front, until you
+        // switch apps yourself.
+        let source = raw["source"] as? String ?? "startup"
+        let opens = event.hookEventName == "SessionStart" && (source == "startup" || source == "resume")
+        if opens { preferredSession = id }
 
         // A session you're not looking at finished or needs you: a nudge, and
         // the badge on the icon says how many.
@@ -270,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Haptics.nudge(times: s.status == .done ? 1 : 2)
         }
         reevaluate()
+        if opens && Prefs.get(.openOnSessionStart) { touchBarController.openForNewSession() }
     }
 
     /// Cost, context and changed lines from Claude Code's status line input.
@@ -387,6 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func frontAppChanged(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         frontBundleID = app?.bundleIdentifier ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        preferredSession = nil
         if frontBundleID == AgentKind.terminalBundleID {
             terminalProbePending = true
             probeTerminal()
@@ -525,6 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let asking = t3Asking {
             return Presentation(agent: asking, status: .attention, host: AgentKind.t3BundleID, tool: nil)
         }
+        if let key = preferredSession, let s = sessions[key] { return present(key, s) }
         guard let front = frontBundleID else { return fallback() }
 
         if front == AgentKind.terminalBundleID {
@@ -589,6 +599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// can stay over any app. Keep the session you last saw, with its live
     /// state; else one that's working; else the newest one.
     private func fallback() -> Presentation? {
+        if let key = preferredSession, let s = sessions[key] { return present(key, s) }
         if let key = shown?.sessionKey, let s = sessions[key] {
             var p = present(key, s)
             if s.agent == .grok { p.models = shown?.models; p.extras.detail = shown?.extras.detail }

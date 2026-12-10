@@ -162,7 +162,7 @@ A package you build yourself skips the "could not verify" step, because macOS on
 
 | To… | Do this |
 |---|---|
-| See what Claude is doing | Glance at the Control Strip, or tap the icon |
+| See what Claude is doing | Glance at the Control Strip, or tap the icon. The bar opens by itself when a Claude session starts, and starts the app if it isn't running |
 | Close the bar | Tap **✕** on the left |
 | Approve a tool | Tap **Allow Once** or **Always Allow** when the bar pops up |
 | Switch model or effort | While Claude is idle: tap the icon, tap the model or effort, pick one |

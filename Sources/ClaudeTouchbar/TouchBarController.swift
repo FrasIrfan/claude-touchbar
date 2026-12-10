@@ -412,6 +412,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     // MARK: - Expanded view
 
+    /// A Claude session just started: open the bar on it, as if the icon was
+    /// tapped. Left alone while a prompt or a picker is up.
+    func openForNewSession() {
+        showTrayIcon()
+        guard status != .permission, picker == .none else { return }
+        ActivityLog.write("open bar: session started")
+        autoOpened = false
+        keepOpen = true
+        expand()
+    }
+
     @objc private func tapTray() {
         ActivityLog.write("tap tray status=\(status) barShowing=\(isExpandedVisible)")
         autoOpened = false

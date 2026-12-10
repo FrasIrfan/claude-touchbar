@@ -3,10 +3,12 @@ import Foundation
 /// What the bar shows, switched from the menu bar menu. Kept in UserDefaults.
 enum Prefs {
     enum Key: String, CaseIterable {
+        case openOnSessionStart
         case showSessionName, showActivity, showCost, showModeButton, showCompactButton, showSessionSwitcher
 
         var title: String {
             switch self {
+            case .openOnSessionStart: return "Open the bar when a session starts"
             case .showSessionName: return "Session name"
             case .showActivity: return "What it's doing"
             case .showCost: return "Cost and context"
@@ -18,7 +20,7 @@ enum Prefs {
 
         var defaultValue: Bool {
             switch self {
-            case .showSessionName, .showActivity, .showSessionSwitcher: return true
+            case .openOnSessionStart, .showSessionName, .showActivity, .showSessionSwitcher: return true
             case .showCost, .showModeButton, .showCompactButton: return false
             }
         }

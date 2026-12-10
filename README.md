@@ -172,6 +172,16 @@ A package you build yourself skips the "could not verify" step, because macOS on
 > [!TIP]
 > The buttons type into the app Claude runs in. In Cursor or VS Code, keep Claude's terminal panel focused so the keys land in the right place.
 
+## Other agents
+
+The icon follows the app in front:
+
+- **T3 Code:** shows the agent of the thread you're in. It reads T3's database, so Thinking lasts for the whole turn. When T3 waits for your answer, the icon blinks. Plan usage comes from T3's cache.
+- **Grok (`agent` in Terminal):** shows the cube with Thinking or Done and the turn time. These come from Grok's log, `~/.grok/logs/unified.jsonl`. The model and effort come from `~/.grok/config.toml`.
+- **Cursor:** shows the cube.
+
+To read Terminal's selected tab, macOS asks once to let Claude Touchbar control Terminal.
+
 ## Settings
 
 Optional. Create `~/.claude-touchbar/config.json` to change what the pickers offer, then quit the app from the **✳** menu and open it again:

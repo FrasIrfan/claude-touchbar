@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Claude Touchbar asks Terminal which command runs in the selected tab, to show the right agent on the Touch Bar.</string>
 	<key>CFBundleExecutable</key>
 	<string>ClaudeTouchbar</string>
 	<key>CFBundleIconFile</key>

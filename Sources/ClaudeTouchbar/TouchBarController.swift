@@ -11,12 +11,12 @@ import AppKit
 final class TouchBarController: NSObject, NSTouchBarDelegate,
                                 NSScrubberDataSource, NSScrubberDelegate, NSScrubberFlowLayoutDelegate {
     enum Status: Equatable {
-        case ready, thinking, permission, done
+        case ready, thinking, permission, attention, done
 
         var glyphState: ClaudeGlyphView.State {
             switch self {
             case .thinking: return .thinking
-            case .permission: return .permission
+            case .permission, .attention: return .permission
             case .ready, .done: return .done
             }
         }
@@ -40,6 +40,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     private var expandedGlyph: ClaudeGlyphView?
     private var statusLabel: NSTextField?
     private var modelButton: NSButton?
+    /// Model line shown, not tappable, for agents other than Claude.
+    private var agentDetail: String?
     private var effortButton: NSButton?
     private var usageButton: NSButton?
     private var fiveHourMeter: UsageMeterView?
@@ -48,7 +50,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     /// know to close it again once it's answered.
     private var autoOpened = false
 
-    /// Bundle id of the app the active Claude session runs in (from hooks).
+    /// Who the bar is showing. Claude keeps the pixel critter; other agents
+    /// get their own mark, and the usage ring follows this agent.
+    var agent: AgentKind = .claude
+    private var plans: [AgentKind: PlanUsage] = [:]
+
+    /// Bundle id of the app the active session runs in (from hooks).
     var hostApp: String?
     /// The tool the current permission prompt is about, e.g. "Bash".
     var permissionTool: String?
@@ -87,6 +94,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         button.widthAnchor.constraint(equalToConstant: 36).isActive = true
         let glyph = ClaudeGlyphView(frame: NSRect(x: 3, y: 0, width: 30, height: 30))
         glyph.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
+        glyph.agent = agent
         glyph.state = status.glyphState
         button.addSubview(glyph)
         item.view = button
@@ -106,7 +114,50 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     // MARK: - Status
 
-    private var isBusy: Bool { status == .thinking || status == .permission }
+    private var isBusy: Bool { status == .thinking || status == .permission || status == .attention }
+
+    /// Show one agent. A permission prompt still opens the answer buttons;
+    /// `.attention` only blinks the icon (T3 is waiting, but the answer is a
+    /// click in that app, not a key we should type).
+    func present(agent: AgentKind, status: Status, host: String?, tool: String?,
+                 workStart: Date? = nil, lastDuration: TimeInterval? = nil, detail: String? = nil) {
+        let detailChanged = detail != agentDetail
+        agentDetail = detail
+        let agentChanged = self.agent != agent
+        self.agent = agent
+        hostApp = host
+        if let tool { permissionTool = tool }
+        showTrayIcon()
+        trayGlyph?.agent = agent
+        expandedGlyph?.agent = agent
+        if let plan = plans[agent], plan != usage {
+            updateUsage(plan, replace: true)
+        }
+        let statusChanged = status != self.status
+        if statusChanged { setStatus(status) }
+        // The source owns the timer: a tab switch must not restart it.
+        let timerChanged = (status == .thinking && workStart != nil && workStart != self.workStart)
+            || (status == .done && lastDuration != nil && lastDuration != self.lastDuration)
+        if status == .thinking, let workStart { self.workStart = workStart }
+        if status == .done, let lastDuration { self.lastDuration = lastDuration }
+        trayGlyph?.agent = agent
+        trayGlyph?.state = self.status.glyphState
+        expandedGlyph?.agent = agent
+        expandedGlyph?.state = self.status.glyphState
+        if (agentChanged || (detailChanged && agent != .claude)) && isExpandedVisible && self.status != .permission {
+            expand()
+        } else if (agentChanged && !statusChanged) || timerChanged {
+            refreshLabels()
+        }
+    }
+
+    /// Latest plan numbers for an agent, usually from T3's cache.
+    func noteUsage(_ plan: PlanUsage, for agent: AgentKind) {
+        guard plans[agent] != plan else { return }
+        plans[agent] = plan
+        guard agent == self.agent else { return }
+        updateUsage(plan, replace: true)
+    }
 
     /// Whether our expanded bar is really on screen. Closing it with the
     /// system ✕ doesn't tell us, so ask the bar rather than trust expandedBar.
@@ -141,7 +192,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         // Haptic nudge when Claude needs you or has finished.
         if new == .permission {
             Haptics.nudge(times: 2)
-        } else if new == .done && (old == .thinking || old == .permission) {
+        } else if new == .attention && old != .permission {
+            Haptics.nudge(times: 1)
+        } else if new == .done && (old == .thinking || old == .permission || old == .attention) {
             Haptics.nudge(times: 1)
         }
 
@@ -171,9 +224,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     }
 
     private var statusText: String {
+        // Other agents use the same words as Claude, after their name.
+        let prefix = agent == .claude ? "" : agent.displayName + " · "
         var text: String
         switch status {
         case .ready: text = "Ready"
+        case .attention: text = "Needs you"
         case .permission:
             text = "Needs permission"
             if let tool = permissionTool { text += " · " + Self.toolLabel(tool) }
@@ -184,11 +240,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             text = "Done ✓"
             if let d = lastDuration { text += " " + Self.format(d) }
         }
-        return text
+        return prefix + text
     }
 
     private func refreshLabels() {
         statusLabel?.stringValue = statusText
+        statusLabel?.textColor = agent.color
         modelButton?.title = sessionInfo.modelName
         effortButton?.title = sessionInfo.effortName
         // Greyed out while Claude is working; tappable once it's idle.
@@ -201,8 +258,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     }
 
     /// New numbers from the status line. Called on the main thread.
-    func updateUsage(_ new: PlanUsage) {
-        let merged = new.merged(into: usage)
+    func updateUsage(_ new: PlanUsage, replace: Bool = false) {
+        let merged = replace ? new : new.merged(into: usage)
         let firstTime = usage == nil
         usage = merged
         merged.save()
@@ -246,6 +303,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             bar.defaultItemIdentifiers = [.back, .usageTitle, .fixedSpaceLarge, .fiveHourMeter, .fixedSpaceLarge, .weekMeter]
         } else if picker != .none {
             bar.defaultItemIdentifiers = [.back, .pickerTitle, .scrubber]
+        } else if agent != .claude {
+            // Model and effort type into Claude. Other agents only get status
+            // and, when T3 has numbers for them, the usage ring.
+            bar.defaultItemIdentifiers = [.escKey, .glyph, .status]
+                + (agentDetail == nil ? [] : [.modelButton])
+                + (usage == nil ? [] : [.usageButton])
         } else {
             bar.defaultItemIdentifiers = [.escKey, .glyph, .status, .modelButton, .effortButton]
                 + (usage == nil ? [] : [.usageButton])
@@ -290,16 +353,22 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         case .glyph:
             let item = NSCustomTouchBarItem(identifier: identifier)
             let glyph = ClaudeGlyphView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+            glyph.agent = agent
             glyph.state = status.glyphState
             expandedGlyph = glyph
             item.view = glyph
             return item
         case .status:
-            let item = label(identifier, statusText, weight: .medium,
-                             color: NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1))
+            let item = label(identifier, statusText, weight: .medium, color: agent.color)
             statusLabel = item.view as? NSTextField
             return item
         case .modelButton:
+            if agent != .claude {
+                // Shown only: the model is set in that agent, not typed from here.
+                let item = button(identifier, agentDetail ?? "", #selector(openModelPicker))
+                (item.view as? NSButton)?.isEnabled = false
+                return item
+            }
             let item = button(identifier, sessionInfo.modelName, #selector(openModelPicker))
             modelButton = item.view as? NSButton
             modelButton?.isEnabled = !isBusy

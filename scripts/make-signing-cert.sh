@@ -36,7 +36,12 @@ CNF
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$WORK/openssl.cnf" \
   -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
 PASS=$(openssl rand -hex 16)
-openssl pkcs12 -export -name "$NAME" -inkey "$WORK/key.pem" -in "$WORK/cert.pem" \
+# OpenSSL 3's default PKCS#12 uses a MAC that `security import` rejects, so
+# ask for the legacy format. macOS's own LibreSSL has no -legacy flag and
+# already writes the old format.
+LEGACY=""
+openssl pkcs12 -help 2>&1 | grep -q -- '-legacy' && LEGACY="-legacy"
+openssl pkcs12 -export $LEGACY -name "$NAME" -inkey "$WORK/key.pem" -in "$WORK/cert.pem" \
   -out "$BACKUP/signing.p12" -passout "pass:$PASS"
 printf '%s\n' "$PASS" > "$BACKUP/signing.p12.password"
 chmod 600 "$BACKUP"/*

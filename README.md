@@ -1,7 +1,3 @@
-
-
-https://github.com/user-attachments/assets/981e5fe5-0f3a-45c5-b614-f55d02ffa5ab
-
 <div align="center">
 
 <img src="docs/images/banner.png" alt="Claude Touchbar: Claude Code, alive on your MacBook's Touch Bar" width="100%">
@@ -21,6 +17,12 @@ https://github.com/user-attachments/assets/981e5fe5-0f3a-45c5-b614-f55d02ffa5ab
 </p>
 
 <br>
+
+<img src="docs/images/launch.gif" alt="Claude Touchbar launch video" width="100%">
+
+<sub>▶ <a href="https://github.com/user-attachments/assets/981e5fe5-0f3a-45c5-b614-f55d02ffa5ab">Watch with sound</a></sub>
+
+<br><br>
 
 <img src="docs/images/hero.gif" alt="Claude Touchbar in action: idle, working, status, permission prompt, model and effort pickers, plan usage" width="100%">
 

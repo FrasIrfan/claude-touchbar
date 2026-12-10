@@ -33,7 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminalCommand: String?
     /// Grok's turn state for the `agent` process in that tab, from its log.
     private var grokState: GrokLog.State?
-    private var grokModel: String?
+    private var grokModels: AgentModels?
+    private var grokUsageCheckedAt: Date?
     private var shown: Presentation?
     private var t3RefreshInFlight = false
 
@@ -45,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var workStart: Date? = nil
         var lastDuration: TimeInterval? = nil
         /// Model line for agents whose model we can't change from the bar.
-        var detail: String? = nil
+        var models: AgentModels? = nil
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -159,7 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let proc = front == AgentKind.terminalBundleID ? TerminalForeground.command() : nil
             let cmd = proc?.name
             let grok = proc.flatMap { $0.name == "agent" ? GrokLog.state(pid: $0.pid) : nil }
-            let grokModel = grok == nil ? nil : GrokLog.modelLabel()
+            let grokModels = grok == nil ? nil : AgentModels.grok()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.t3RefreshInFlight = false
@@ -173,10 +174,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let liveCmd = self.frontBundleID == AgentKind.terminalBundleID ? cmd : nil
                 let liveGrok = liveCmd == nil ? nil : grok
                 let cmdChanged = liveCmd != self.terminalCommand || liveGrok != self.grokState
-                    || grokModel != self.grokModel
+                    || grokModels != self.grokModels
                 self.terminalCommand = liveCmd
                 self.grokState = liveGrok
-                self.grokModel = grokModel
+                self.grokModels = grokModels
+                if liveGrok != nil { self.refreshGrokUsageIfDue() }
                 for (agent, plan) in snap.usage {
                     self.touchBarController.noteUsage(plan, for: agent)
                 }
@@ -198,7 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             watchingItem?.title = "Showing \(next.agent.displayName)"
             touchBarController.present(agent: next.agent, status: next.status, host: next.host, tool: next.tool,
                                        workStart: next.workStart, lastDuration: next.lastDuration,
-                                       detail: next.detail)
+                                       models: next.models)
         } else {
             ActivityLog.write("hide icon")
             watchingItem?.title = "Waiting for a focused agent"
@@ -223,7 +225,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let g = grokState ?? GrokLog.State()
             let status: TouchBarController.Status = g.working ? .thinking : (g.lastDuration != nil ? .done : .ready)
             return Presentation(agent: .grok, status: status, host: front, tool: nil,
-                                workStart: g.workStart, lastDuration: g.lastDuration, detail: grokModel)
+                                workStart: g.workStart, lastDuration: g.lastDuration, models: grokModels)
+        }
+        // A Terminal tab at a plain shell prompt runs no agent: don't show a
+        // Claude session that lives in another tab.
+        if front == AgentKind.terminalBundleID, let cmd = terminalCommand, Self.shells.contains(cmd) {
+            return nil
         }
         if let session = newestSession(hostedBy: front) {
             return Presentation(agent: .claude, status: session.status, host: session.host, tool: session.tool,
@@ -251,6 +258,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return Presentation(agent: .cursor, status: .ready, host: front, tool: nil)
         }
         return nil
+    }
+
+    private static let shells: Set<String> = ["zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "login"]
+
+    /// Grok's plan usage costs a network call, so ask at most every 2 minutes,
+    /// and only while a Grok tab is in front.
+    private func refreshGrokUsageIfDue() {
+        if let last = grokUsageCheckedAt, Date().timeIntervalSince(last) < 120 { return }
+        grokUsageCheckedAt = Date()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let plan = GrokLog.planUsage() else { return }
+            DispatchQueue.main.async { self?.touchBarController.noteUsage(plan, for: .grok) }
+        }
     }
 
     /// One line describing what the bar should show, rewritten on every

@@ -50,6 +50,13 @@ enum AgentKind: Hashable {
         }
     }
 
+    /// Text color on a fill of `color`: dark on light accents (Grok's white).
+    var textOnColor: NSColor {
+        let c = color.usingColorSpace(.sRGB) ?? color
+        let luminance = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+        return luminance > 0.6 ? .black : .white
+    }
+
     /// Idle mark. Claude keeps its pixel critter; the others use a letter.
     var monogram: String? {
         switch self {

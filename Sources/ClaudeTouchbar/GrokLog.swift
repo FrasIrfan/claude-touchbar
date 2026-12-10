@@ -48,11 +48,14 @@ enum GrokLog {
         }
         return state
     }
+}
 
-    /// "grok-4.7 · medium" from `~/.grok/config.toml`, when set there.
-    static func modelLabel() -> String? {
+extension GrokLog {
+    /// Model and effort from `[models]` in `~/.grok/config.toml`. `/model`
+    /// saves the default there, so this follows switches made in Grok too.
+    static func currentModel() -> (model: String?, effort: String?) {
         let url = home.appendingPathComponent(".grok/config.toml")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return (nil, nil) }
         var inModels = false
         var model: String?
         var effort: String?
@@ -66,7 +69,83 @@ enum GrokLog {
             if key == "default" { model = value.components(separatedBy: "[").first }
             if key == "default_reasoning_effort" { effort = value }
         }
-        guard let model, !model.isEmpty else { return nil }
-        return [model, effort].compactMap { $0 }.joined(separator: " · ")
+        return (model, effort)
+    }
+
+    /// Models Grok offers, in its own order, from the list it caches.
+    static func models() -> [AgentModels.Option] {
+        let url = home.appendingPathComponent(".grok/agent-host/models_cache.json")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = root["models"] else { return [] }
+        // An object keyed "0000", "0001", … in list order (or a plain list).
+        let list: [[String: Any]]
+        if let array = raw as? [[String: Any]] {
+            list = array
+        } else if let byIndex = raw as? [String: [String: Any]] {
+            list = byIndex.keys.sorted().compactMap { byIndex[$0] }
+        } else {
+            return []
+        }
+        return list.compactMap { m in
+            guard let id = m["name"] as? String, id != "default",
+                  m["supportsAgent"] as? Bool != false else { return nil }
+            let name = (m["clientDisplayName"] as? String) ?? id
+            return AgentModels.Option(id: id, name: name)
+        }
+    }
+
+    /// Plan usage from `agent usage --json`: one weekly window on Grok plans.
+    static func planUsage() -> PlanUsage? {
+        let candidates = [".local/bin/agent", ".grok/bin/agent-host"].map { home.appendingPathComponent($0).path }
+        guard let exe = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: exe)
+        task.arguments = ["usage", "--json"]
+        task.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        do { try task.run() } catch { return nil }
+        // Don't hang the poll on a slow network call.
+        let deadline = Date().addingTimeInterval(20)
+        while task.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        if task.isRunning { task.terminate(); return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["status"] as? String == "ok",
+              let percent = (root["usedPercent"] as? NSNumber)?.doubleValue else { return nil }
+        let iso = ISO8601DateFormatter()
+        let reset = (root["resetsAt"] as? String).flatMap { iso.date(from: $0) }
+        let window = PlanUsage.Window(percent: percent, resetsAt: reset)
+        // Grok reports one window; its `period` says which.
+        if root["period"] as? String == "weekly" {
+            return PlanUsage(fiveHour: nil, sevenDay: window)
+        }
+        return PlanUsage(fiveHour: window, sevenDay: nil)
+    }
+}
+
+/// Model and effort choices for an agent other than Claude, and what is set now.
+struct AgentModels: Equatable {
+    struct Option: Equatable {
+        var id: String
+        var name: String
+    }
+    var model: String?
+    var effort: String?
+    var models: [Option]
+    var efforts: [String]
+
+    var modelName: String {
+        guard let model else { return "Model" }
+        return models.first(where: { $0.id == model })?.name ?? model
+    }
+    var effortName: String { effort.map { "\($0) effort" } ?? "Effort" }
+
+    static func grok() -> AgentModels {
+        let now = GrokLog.currentModel()
+        return AgentModels(model: now.model, effort: now.effort,
+                           models: GrokLog.models(), efforts: ["low", "medium", "high", "xhigh"])
     }
 }

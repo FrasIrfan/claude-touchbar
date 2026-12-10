@@ -168,11 +168,13 @@ A package you build yourself skips the "could not verify" step, because macOS on
 | Switch model or effort | While Claude is idle: tap the icon, tap the model or effort, pick one |
 | Check your plan usage | Tap the icon, then the ring at the end |
 | Go back to a session | Tap the status or the session name: its app comes forward, and in Terminal its own tab |
-| Switch sessions | Tap the stack button (it shows how many are running) and pick one |
+| Switch sessions | Tap the stack button next to **esc** (it shows how many are running) and pick one. Sessions that need you are red |
 | Stop Grok mid-turn | Tap **stop** (it sends Ctrl+C) |
 | See what the app is doing | Menu bar **✳** → **Show Activity Log** |
 
 The bar stays up when you switch to Chrome or any other app, so you can keep an eye on a session from anywhere. Next to the status it shows the session's project, and while Claude works, what it's doing (`$ npm test`, `Edit · main.swift`, or the current task of its to-do list). A small number on the icon counts the other sessions that are working; it turns red when one needs you, and the Touch Bar taps once when a session in the background finishes.
+
+VoiceOver reads the status, the session, the usage ring and the switcher. With **Reduce Motion** on (System Settings → Accessibility → Display), the icon stops spinning and a prompt blinks more slowly. Sessions are kept in `~/.claude-touchbar/sessions.json`, so a restart doesn't forget them.
 
 > [!TIP]
 > The buttons type into the app Claude runs in. In Cursor or VS Code, keep Claude's terminal panel focused so the keys land in the right place.

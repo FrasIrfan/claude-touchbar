@@ -10,7 +10,7 @@ import AppKit
 ///   permission (auto):   [esc] [✳] [Needs permission] [Allow Once] [Always Allow] [Reject]
 final class TouchBarController: NSObject, NSTouchBarDelegate,
                                 NSScrubberDataSource, NSScrubberDelegate, NSScrubberFlowLayoutDelegate {
-    enum Status: Equatable {
+    enum Status: String, Codable, Equatable {
         case ready, thinking, permission, attention, done
 
         var glyphState: ClaudeGlyphView.State {
@@ -372,6 +372,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             let ring = UsageRing.image(usage, accent: agent.color)
             if usageButton.image !== ring { usageButton.image = ring }
         }
+        updateAccessibility()
         // The meters count down to the reset, so they redraw while open.
         if picker == .usage {
             fiveHourMeter?.usageWindow = usage?.fiveHour
@@ -471,19 +472,19 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         if picker == .sessions { return [.back, .scrubber] }
         if picker != .none { return [.back, .pickerTitle, .scrubber] }
         let detail: [NSTouchBarItem.Identifier] = extras.detail == nil ? [] : [.detail]
+        // The switcher sits on the left, next to esc, under the left hand.
+        let left: [NSTouchBarItem.Identifier] = [.escKey]
+            + (sessionChoices.count >= 2 ? [.sessionsButton] : []) + [.glyph, .status]
+        let ring: [NSTouchBarItem.Identifier] = usage == nil ? [] : [.usageButton]
         if agent != .claude {
-            return [.escKey, .glyph, .status] + detail
-                + (agentModels == nil || isBusy ? [] : [.modelButton, .effortButton])
-                + (usage == nil ? [] : [.usageButton])
-                + (sessionChoices.count >= 2 ? [.sessionsButton] : [])
+            return left + detail
+                + (agentModels == nil || isBusy ? [] : [.modelButton, .effortButton]) + ring
         }
         let mode: [NSTouchBarItem.Identifier] = extras.mode == nil ? [] : [.modeButton]
-        let ring: [NSTouchBarItem.Identifier] = (usage == nil ? [] : [.usageButton])
-            + (sessionChoices.count >= 2 ? [.sessionsButton] : [])
         // Working: model and effort can't change, so their room goes to what
         // Claude is doing. Idle: the controls, and compact when context is high.
-        if isBusy { return [.escKey, .glyph, .status] + detail + mode + ring }
-        return [.escKey, .glyph, .status] + detail + mode
+        if isBusy { return left + detail + mode + ring }
+        return left + detail + mode
             + (Self.canCompact(extras) ? [.compactButton] : [])
             + [.modelButton, .effortButton] + ring
     }
@@ -594,6 +595,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             let button = NSButton(title: "", target: self, action: #selector(openSessions))
             button.image = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: "Sessions")
             button.imagePosition = .imageLeading
+            button.translatesAutoresizingMaskIntoConstraints = false
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 72).isActive = true
             sessionsButton = button
             styleSessionsButton()
             item.view = button
@@ -716,8 +719,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     private func styleSessionsButton() {
         guard let button = sessionsButton else { return }
         button.title = "\(sessionChoices.count)"
-        let needsYou = sessionChoices.contains { !$0.isShown && ($0.status == .permission || $0.status == .attention) }
-        button.bezelColor = needsYou ? NSColor(srgbRed: 0.60, green: 0.18, blue: 0.16, alpha: 1) : nil
+        let waiting = sessionChoices.filter { !$0.isShown && ($0.status == .permission || $0.status == .attention) }.count
+        button.bezelColor = waiting > 0 ? Self.needsYouColor : nil
+        button.setAccessibilityLabel("\(sessionChoices.count) sessions" + (waiting > 0 ? ", \(waiting) need you" : "") + ". Switch session")
     }
 
     func setSessions(_ choices: [SessionChoice]) {
@@ -774,6 +778,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     func scrubber(_ scrubber: NSScrubber, viewForItemAt index: Int) -> NSScrubberItemView {
         let view = scrubber.makeItem(withIdentifier: .option, owner: nil) as? OptionItemView
             ?? OptionItemView(frame: .zero)
+        if picker == .sessions, index < sessionChoices.count {
+            // Sessions waiting on you stand out in red, whichever agent.
+            let c = sessionChoices[index]
+            view.configure(title: optionTitle(index), isCurrent: c.isShown, agent: c.agent,
+                           alert: c.status == .permission || c.status == .attention)
+            view.setAccessibilityLabel("\(c.agent.displayName) session \(c.title), \(Self.shortStatus(c.status))")
+            return view
+        }
         let isFast = pickerOptions[index] == Self.fastOption
         view.configure(title: optionTitle(index),
                        isCurrent: isFast ? agentModels?.fast == true : index == currentPickerIndex, agent: agent)
@@ -854,6 +866,22 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     }
 
     static let fastOption = "fast"
+    static let needsYouColor = NSColor(srgbRed: 0.72, green: 0.20, blue: 0.17, alpha: 1)
+
+    /// What VoiceOver reads for the icon, the status and the ring.
+    private func updateAccessibility() {
+        let what = "\(agent.displayName), \(statusText)" + (extras.detail.map { ", \($0)" } ?? "")
+        expandedGlyph?.setAccessibilityLabel(what + ". Go to session")
+        statusLabel?.setAccessibilityLabel(what + ". Go to session")
+        trayGlyph?.setAccessibilityLabel(what)
+        if let u = usage {
+            var parts: [String] = []
+            if let f = u.fiveHour { parts.append("\(Int(f.currentPercent))% of 5 hour limit") }
+            if let w = u.sevenDay { parts.append("\(Int(w.currentPercent))% of weekly limit") }
+            usageButton?.setAccessibilityLabel("Plan usage: " + parts.joined(separator: ", "))
+        }
+        escButton?.setAccessibilityLabel(escTitle == "stop" ? "Stop Grok" : "Escape")
+    }
 
     static func shortStatus(_ s: Status) -> String {
         switch s {
@@ -1023,13 +1051,14 @@ final class OptionItemView: NSScrubberItemView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func configure(title: String, isCurrent: Bool, agent: AgentKind = .claude) {
+    func configure(title: String, isCurrent: Bool, agent: AgentKind = .claude, alert: Bool = false) {
         label.stringValue = title
         label.textColor = isCurrent ? agent.textOnColor : .white
-        label.font = .systemFont(ofSize: 15, weight: isCurrent ? .semibold : .regular)
+        label.font = .systemFont(ofSize: 15, weight: isCurrent || alert ? .semibold : .regular)
         layer?.backgroundColor = (isCurrent
             ? agent.color
-            : NSColor(white: 0.24, alpha: 1)).cgColor
+            : alert ? TouchBarController.needsYouColor : NSColor(white: 0.24, alpha: 1)).cgColor
+        setAccessibilityLabel(title + (isCurrent ? ", current" : ""))
     }
 }
 

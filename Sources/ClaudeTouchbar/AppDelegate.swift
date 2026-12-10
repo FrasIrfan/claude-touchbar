@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var watchingItem: NSMenuItem?
 
     /// One Claude Code or Grok session, from its hooks.
-    private struct LiveSession {
+    private struct LiveSession: Codable {
         var agent: AgentKind = .claude
         var host: String?
         /// The terminal it runs in ("/dev/ttys003"), to match the tab in front.
@@ -43,7 +43,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var linesAdded: Int?
         var linesRemoved: Int?
     }
-    private var sessions: [String: LiveSession] = [:]
+    private var sessions: [String: LiveSession] = [:] {
+        didSet { scheduleSave() }
+    }
+    private var saveScheduled = false
+    private static var sessionsURL: URL { Config.directory.appendingPathComponent("sessions.json") }
+
+    /// Kept on disk, so a restart (an update, a crash) doesn't forget the
+    /// sessions running in other tabs. Written at most once a second.
+    private func scheduleSave() {
+        guard !saveScheduled else { return }
+        saveScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self else { return }
+            self.saveScheduled = false
+            if let data = try? JSONEncoder().encode(self.sessions) {
+                try? data.write(to: Self.sessionsURL, options: .atomic)
+            }
+        }
+    }
+
+    private func loadSessions() {
+        guard let data = try? Data(contentsOf: Self.sessionsURL),
+              let saved = try? JSONDecoder().decode([String: LiveSession].self, from: data) else { return }
+        sessions = saved
+        pruneStaleSessions()
+    }
     private var t3Project: String?
     private var frontBundleID: String?
     private var t3Focused: AgentKind = .claude
@@ -123,6 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         touchBarController.onCycleMode = { [weak self] in self?.cycledMode() }
         refreshT3()
+        loadSessions()
         pruneStaleSessions()
         reevaluate()
         let server = HookSocketServer(path: Config.socketPath) { [weak self] data in

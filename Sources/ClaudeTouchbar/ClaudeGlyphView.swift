@@ -36,6 +36,10 @@ final class ClaudeGlyphView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        // Reduce Motion switched on or off: redo the animations at once.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(displayOptionsChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         layerContentsRedrawPolicy = .never
         let root = layer!
         for l in [turner, mark, letter, spinner] as [CALayer] {
@@ -56,6 +60,10 @@ final class ClaudeGlyphView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    @objc private func displayOptionsChanged() { configure() }
+
+    deinit { NSWorkspace.shared.notificationCenter.removeObserver(self) }
 
     // Let taps fall through to the button this view sits in.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -135,7 +143,9 @@ final class ClaudeGlyphView: NSView {
 
         // Spin and breathe while working. Other agents' letters keep still
         // and the ring around them turns instead.
-        if working && agent.monogram == nil || working && (agent == .cursor || agent == .grok) {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion { spinner.removeAllAnimations() }
+        if !reduceMotion, working && agent.monogram == nil || working && (agent == .cursor || agent == .grok) {
             turner.add(Self.turn(period: Self.turnPeriod), forKey: "turn")
             let breathe = CABasicAnimation(keyPath: "transform.scale")
             breathe.fromValue = 0.8
@@ -150,7 +160,7 @@ final class ClaudeGlyphView: NSView {
             let blink = CABasicAnimation(keyPath: "opacity")
             blink.fromValue = 1.0
             blink.toValue = 0.35
-            blink.duration = Self.blinkPeriod / 2
+            blink.duration = (reduceMotion ? Self.blinkPeriod * 2 : Self.blinkPeriod) / 2
             blink.autoreverses = true
             blink.repeatCount = .infinity
             blink.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)

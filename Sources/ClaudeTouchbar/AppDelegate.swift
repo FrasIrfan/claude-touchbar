@@ -37,6 +37,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var grokUsageCheckedAt: Date?
     private var shown: Presentation?
     private var t3RefreshInFlight = false
+    private var terminalProbeInFlight = false
+    /// Terminal just came to the front and its tab isn't read yet: keep what
+    /// the bar shows instead of guessing (that guess was the Claude flash).
+    private var terminalProbePending = false
+    /// A hide waits a moment, so passing through another app doesn't blink.
+    private var pendingHide: DispatchWorkItem?
 
     private struct Presentation: Equatable {
         var agent: AgentKind
@@ -65,6 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.refreshT3()
+        }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.probeTerminal()
         }
         refreshT3()
         reevaluate()
@@ -144,23 +153,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func frontAppChanged(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         frontBundleID = app?.bundleIdentifier ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if frontBundleID != AgentKind.terminalBundleID { terminalCommand = nil; grokState = nil }
+        if frontBundleID == AgentKind.terminalBundleID {
+            terminalProbePending = true
+            probeTerminal()
+        } else {
+            terminalProbePending = false
+            terminalCommand = nil
+            grokState = nil
+        }
         reevaluate()
-        refreshT3()
     }
 
     private func refreshT3() {
         guard !t3RefreshInFlight else { return }
         t3RefreshInFlight = true
-        // Read on the main thread; the hop below must not touch self's state.
-        let front = frontBundleID
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let snap = T3Bridge.snapshot()
-            // Tab switches don't change the front app, so poll the tty here.
-            let proc = front == AgentKind.terminalBundleID ? TerminalForeground.command() : nil
-            let cmd = proc?.name
-            let grok = proc.flatMap { $0.name == "agent" ? GrokLog.state(pid: $0.pid) : nil }
-            let grokModels = grok == nil ? nil : AgentModels.grok()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.t3RefreshInFlight = false
@@ -170,19 +178,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.t3Asking = snap.asking
                 self.t3Working = snap.working
                 self.t3WorkingSince = snap.workingSince
-                // The front app may have changed while we were off the main thread.
-                let liveCmd = self.frontBundleID == AgentKind.terminalBundleID ? cmd : nil
-                let liveGrok = liveCmd == nil ? nil : grok
-                let cmdChanged = liveCmd != self.terminalCommand || liveGrok != self.grokState
-                    || grokModels != self.grokModels
-                self.terminalCommand = liveCmd
-                self.grokState = liveGrok
-                self.grokModels = grokModels
-                if liveGrok != nil { self.refreshGrokUsageIfDue() }
                 for (agent, plan) in snap.usage {
                     self.touchBarController.noteUsage(plan, for: agent)
                 }
-                if focusChanged || workChanged || cmdChanged || self.shown == nil { self.reevaluate() }
+                if focusChanged || workChanged || self.shown == nil { self.reevaluate() }
+            }
+        }
+    }
+
+    /// Reads what Terminal's selected tab runs (and, for Grok, its turn state).
+    /// Tab and window switches inside Terminal don't change the front app, so
+    /// this polls every second while Terminal is in front.
+    private func probeTerminal() {
+        guard frontBundleID == AgentKind.terminalBundleID else {
+            terminalProbePending = false
+            return
+        }
+        guard !terminalProbeInFlight else { return }
+        terminalProbeInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = TerminalForeground.command()
+            let grok = proc.flatMap { $0.name == "agent" ? GrokLog.state(pid: $0.pid) : nil }
+            let grokModels = grok == nil ? nil : AgentModels.grok()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.terminalProbeInFlight = false
+                // Terminal went to the back while we were reading: drop it.
+                guard self.frontBundleID == AgentKind.terminalBundleID else { return }
+                let wasPending = self.terminalProbePending
+                self.terminalProbePending = false
+                let changed = proc?.name != self.terminalCommand || grok != self.grokState
+                    || grokModels != self.grokModels
+                self.terminalCommand = proc?.name
+                self.grokState = grok
+                self.grokModels = grokModels
+                if grok != nil { self.refreshGrokUsageIfDue() }
+                if changed || wasPending { self.reevaluate() }
             }
         }
     }
@@ -191,9 +222,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// agent window is in front. A Claude session running in the background
     /// stays off the bar.
     private func reevaluate() {
+        if terminalProbePending && frontBundleID == AgentKind.terminalBundleID { return }
         let next = choosePresentation()
         writeStateLine(next)
+        if next != nil {
+            pendingHide?.cancel()
+            pendingHide = nil
+        }
         if next == shown { return }
+        if next == nil {
+            guard pendingHide == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingHide = nil
+                guard self.choosePresentation() == nil, self.shown != nil else { return }
+                self.shown = nil
+                ActivityLog.write("hide icon")
+                self.watchingItem?.title = "Waiting for a focused agent"
+                self.touchBarController.hideTrayIcon()
+            }
+            pendingHide = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+            return
+        }
         shown = next
         if let next {
             ActivityLog.write("show \(next.agent.displayName) \(next.status) host=\(next.host ?? "-")")
@@ -277,7 +328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// reevaluate, to compare against `screencapture -b`.
     private func writeStateLine(_ p: Presentation?) {
         let line = [
-            ISO8601DateFormatter().string(from: Date()),
+            ActivityLog.stamp.string(from: Date()),
             "front=\(frontBundleID ?? "-")",
             "tab=\(terminalCommand ?? "-")",
             "t3=\(t3Focused.displayName)\(t3Working != nil ? "+running" : "")",

@@ -52,6 +52,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     /// True when we opened the bar ourselves for a permission prompt, so we
     /// know to close it again once it's answered.
     private var autoOpened = false
+    /// You opened the bar and haven't closed it: keep it open across agent
+    /// and window switches, and open it again when the icon comes back.
+    private var keepOpen = false
 
     /// Who the bar is showing. Claude keeps the pixel critter; other agents
     /// get their own mark, and the usage ring follows this agent.
@@ -156,7 +159,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         expandedGlyph?.agent = agent
         expandedGlyph?.state = self.status.glyphState
         if agentChanged && isExpandedVisible && self.status != .permission {
-            picker = .none
+            // The usage view stays on usage (now this agent's); a model or
+            // effort list belongs to the agent it was opened for.
+            if picker != .usage { picker = .none }
+            expand()
+        } else if keepOpen && !isExpandedVisible && self.status != .permission {
+            if picker != .usage { picker = .none }
             expand()
         } else if modelsChanged && agent != .claude && hadModels != (newModels != nil)
                     && isExpandedVisible && picker == .none && self.status != .permission {
@@ -203,6 +211,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         // Closed behind our back (the system ✕): forget it, and put the
         // icon back, since macOS takes it out of the Control Strip then.
         ActivityLog.write("bar was closed with ✕")
+        keepOpen = false
         clearExpanded()
         picker = .none
         reassertTrayIcon()
@@ -246,7 +255,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             permissionTool = nil
             // Answered (here or in the terminal): close if we opened it,
             // otherwise swap back to the normal expanded layout.
-            if autoOpened { collapse() } else if isExpandedVisible { expand() }
+            if autoOpened && !keepOpen { collapse() } else if isExpandedVisible || keepOpen { expand() }
             autoOpened = false
         }
 
@@ -321,39 +330,56 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     @objc private func tapTray() {
         ActivityLog.write("tap tray status=\(status) barShowing=\(isExpandedVisible)")
         autoOpened = false
+        keepOpen = true
         picker = .none
         expand()
     }
 
+    private var expandedFullWidth = false
+
     private func expand() {
-        if let bar = expandedBar { SystemModalTouchBar.dismiss(bar) }
+        let ids = expandedItemIdentifiers()
+        let fullWidth = picker != .none
+        // Same width as the bar on screen: swap its items in place. Presenting
+        // a new bar makes macOS slide the old one out and the new one in,
+        // with your normal Touch Bar showing between (the flash on switches).
+        if let bar = expandedBar, bar.isVisible, fullWidth == expandedFullWidth {
+            clearItems()
+            bar.defaultItemIdentifiers = []
+            bar.defaultItemIdentifiers = ids
+            return
+        }
+        let old = expandedBar
         clearExpanded()
         let bar = NSTouchBar()
         bar.delegate = self
+        bar.defaultItemIdentifiers = ids
+        expandedBar = bar
+        expandedFullWidth = fullWidth
+        SystemModalTouchBar.present(bar, trayIdentifier: NSTouchBarItem.Identifier.tray.rawValue,
+                                    fullWidth: fullWidth)
+        if let old { SystemModalTouchBar.dismiss(old) }
+    }
+
+    private func expandedItemIdentifiers() -> [NSTouchBarItem.Identifier] {
         if status == .permission {
-            bar.defaultItemIdentifiers = [.escKey, .glyph, .status, .flexibleSpace,
-                                          .allowOnce, .alwaysAllow, .reject]
-        } else if picker == .usage {
+            return [.escKey, .glyph, .status, .flexibleSpace, .allowOnce, .alwaysAllow, .reject]
+        }
+        if picker == .usage {
             // Only the windows this agent reports (Grok has a weekly one only).
             var ids: [NSTouchBarItem.Identifier] = [.back, .usageTitle]
             if usage?.fiveHour != nil || usage == nil { ids += [.fixedSpaceLarge, .fiveHourMeter] }
             if usage?.sevenDay != nil || usage == nil { ids += [.fixedSpaceLarge, .weekMeter] }
-            bar.defaultItemIdentifiers = ids
-        } else if picker != .none {
-            bar.defaultItemIdentifiers = [.back, .pickerTitle, .scrubber]
-        } else if agent != .claude {
-            // Model and effort type into Claude. Other agents only get status
-            // and, when T3 has numbers for them, the usage ring.
-            bar.defaultItemIdentifiers = [.escKey, .glyph, .status]
+            return ids
+        }
+        if picker != .none { return [.back, .pickerTitle, .scrubber] }
+        if agent != .claude {
+            return [.escKey, .glyph, .status]
                 + (agentModels == nil ? [] : [.modelButton, .effortButton])
                 + (usage == nil ? [] : [.usageButton])
-        } else {
-            bar.defaultItemIdentifiers = [.escKey, .glyph, .status, .modelButton, .effortButton]
-                + (usage == nil ? [] : [.usageButton])
         }
-        expandedBar = bar
-        SystemModalTouchBar.present(bar, trayIdentifier: NSTouchBarItem.Identifier.tray.rawValue,
-                                    fullWidth: picker != .none)
+        return [.escKey, .glyph, .status, .modelButton, .effortButton]
+            + (usage == nil ? [] : [.usageButton])
     }
 
     private func collapse() {
@@ -373,6 +399,11 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     private func clearExpanded() {
         expandedBar = nil
+        clearItems()
+    }
+
+    /// Forget the item views; the bar asks its delegate for fresh ones.
+    private func clearItems() {
         expandedGlyph = nil
         statusLabel = nil
         modelButton = nil
@@ -510,6 +541,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     @objc private func openUsage() {
         ActivityLog.write("open usage status=\(status)")
         guard status != .permission else { return }
+        keepOpen = true
         picker = .usage
         expand()
     }
@@ -698,9 +730,11 @@ final class OptionItemView: NSScrubberItemView {
 
 /// Small activity log at ~/.claude-touchbar/activity.log for troubleshooting taps.
 enum ActivityLog {
+    static let stamp = ISO8601DateFormatter()
+
     static func write(_ line: String) {
         let url = Config.directory.appendingPathComponent("activity.log")
-        let stamp = ISO8601DateFormatter().string(from: Date())
+        let stamp = Self.stamp.string(from: Date())
         let text = "\(stamp) \(line)\n"
         if let handle = try? FileHandle(forWritingTo: url) {
             handle.seekToEndOfFile()

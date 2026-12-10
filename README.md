@@ -167,7 +167,12 @@ A package you build yourself skips the "could not verify" step, because macOS on
 | Approve a tool | Tap **Allow Once** or **Always Allow** when the bar pops up |
 | Switch model or effort | While Claude is idle: tap the icon, tap the model or effort, pick one |
 | Check your plan usage | Tap the icon, then the ring at the end |
+| Go back to a session | Tap the status or the session name: its app comes forward, and in Terminal its own tab |
+| Switch sessions | Tap the stack button (it shows how many are running) and pick one |
+| Stop Grok mid-turn | Tap **stop** (it sends Ctrl+C) |
 | See what the app is doing | Menu bar **✳** → **Show Activity Log** |
+
+The bar stays up when you switch to Chrome or any other app, so you can keep an eye on a session from anywhere. Next to the status it shows the session's project, and while Claude works, what it's doing (`$ npm test`, `Edit · main.swift`, or the current task of its to-do list). A small number on the icon counts the other sessions that are working; it turns red when one needs you, and the Touch Bar taps once when a session in the background finishes.
 
 > [!TIP]
 > The buttons type into the app Claude runs in. In Cursor or VS Code, keep Claude's terminal panel focused so the keys land in the right place.
@@ -177,7 +182,7 @@ A package you build yourself skips the "could not verify" step, because macOS on
 The icon follows the app in front:
 
 - **T3 Code:** shows the agent of the thread you're in. It reads T3's database, so Thinking lasts for the whole turn. When T3 waits for your answer, the icon blinks. Plan usage comes from T3's cache.
-- **Grok (`agent` in Terminal):** shows the cube with Thinking or Done and the turn time. These come from Grok's log, `~/.grok/logs/unified.jsonl`. Tap the model or effort to switch: the list comes from Grok's model cache, and the bar types `/model` or `/effort` into the tab. The ring shows your weekly Grok limit from `agent usage`, checked every 2 minutes while the tab is in front.
+- **Grok (`agent` in Terminal):** shows the cube with Thinking, Needs you, Done, Stopped or Failed and the turn time. These come from Grok's hooks (it runs the ones in `~/.claude/settings.json`, plus `~/.grok/hooks/claude-touchbar.json`) and from its log, `~/.grok/logs/unified.jsonl`. Tap the model or effort to switch: the list comes from Grok's model cache, and the bar types `/model` or `/effort` into the tab. The effort list has a **fast** switch when the model offers it. The ring shows your weekly Grok limit from `agent usage`, checked every 2 minutes while the tab is in front.
 - A Terminal tab at a shell prompt shows nothing, even when Claude runs in another tab.
 
 Each agent keeps its own color and its own usage numbers.
@@ -187,7 +192,9 @@ To read Terminal's selected tab, macOS asks once to let Claude Touchbar control 
 
 ## Settings
 
-Optional. Create `~/.claude-touchbar/config.json` to change what the pickers offer, then quit the app from the **✳** menu and open it again:
+**What the bar shows** is switched from the menu bar **✳** → **Show on the Touch Bar**: session name, what it's doing, cost and context, a permission mode button, a compact button (when the context is 70% full) and the session switcher. Cost, mode and compact are off at first to keep the bar short.
+
+**The pickers** are optional. Create `~/.claude-touchbar/config.json` to change what the pickers offer, then quit the app from the **✳** menu and open it again:
 
 ```json
 {
@@ -210,7 +217,7 @@ flowchart LR
     E -- "keystrokes: /model, 1, 2, Esc" --> A
 ```
 
-- **[Claude Code hooks](https://docs.anthropic.com/en/docs/claude-code/hooks)** run a tiny script on each event (session start, prompt, tool use, permission request, stop). It forwards the event to the app over a local socket. If the app isn't running, the script does nothing, so your sessions are never affected.
+- **[Claude Code hooks](https://docs.anthropic.com/en/docs/claude-code/hooks)** run a tiny script on each event (session start, prompt, tool use, permission request, subagents, compaction, stop). It forwards the event to the app over a local socket. If the app isn't running, the script does nothing, so your sessions are never affected.
 - **Claude Code's [status line](https://code.claude.com/docs/en/statusline)** gives the app your plan usage, the same numbers as `/usage`. If you already had a status line, it keeps showing exactly as before.
 - **The session transcript** is read only to learn the current model and effort.
 - **Buttons send keystrokes**, exactly like typing them yourself.

@@ -68,7 +68,7 @@ You cannot grant this yourself. Without it the Touch Bar still shows status, but
 ```bash
 pgrep -lf ClaudeTouchbar                                   # the app is running
 cat ~/.claude-touchbar/accessibility.txt                         # "trusted" once allowed
-grep -c claude-touchbar-relay ~/.claude/settings.json            # 8 hooks
+grep -c claude-touchbar-relay ~/.claude/settings.json            # 11 hooks
 grep -c claude-touchbar-statusline ~/.claude/settings.json       # 1: the status line (plan usage)
 ls ~/Library/LaunchAgents/com.frasirfan.claudetouchbar.plist          # starts at login
 ```

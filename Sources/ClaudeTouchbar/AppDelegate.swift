@@ -1,8 +1,8 @@
 import AppKit
 
 /// Wires hook events to the Touch Bar:
-///  - while any Claude Code session is alive, an animated ✳ sits in the
-///    Control Strip; the rest of the Touch Bar stays exactly as macOS has it
+///  - while an agent is in front, its mark sits in the Control Strip; the
+///    rest of the Touch Bar stays exactly as macOS has it
 ///  - tapping it shows the status: Thinking… / Needs permission / Done ✓
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let sessionInfo = SessionInfo()
@@ -11,33 +11,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var watchingItem: NSMenuItem?
 
-    /// One Claude Code session. Other agents don't send these hooks; they
-    /// show up from the focused window or from T3 waiting on input.
+    /// One Claude Code or Grok session, from its hooks.
     private struct LiveSession {
+        var agent: AgentKind = .claude
         var host: String?
-        var status: TouchBarController.Status
+        /// The terminal it runs in ("/dev/ttys003"), to match the tab in front.
+        var tty: String?
+        var status: TouchBarController.Status = .ready
         var tool: String?
         var updated = Date()
-        /// When this session's current piece of work began, and how long the
-        /// last one took. Kept here so switching tabs doesn't restart the timer.
+        /// When the current piece of work began, and how long the last one
+        /// took. Kept here so switching tabs doesn't restart the timer.
         var workStart: Date?
         var lastDuration: TimeInterval?
+        /// Shown instead of the plain status: "Compacting…", "Stopped", …
+        var note: String?
+        /// What it's doing right now: "$ npm test", "Edit · main.swift".
+        var activity: String?
+        /// Claude's permission mode: default, acceptEdits, plan, bypassPermissions.
+        var mode: String?
+        /// Short name to recognise the session by: its project folder.
+        var project: String?
+        var subagents = 0
+        /// Claude's todo list: done / total, and the task in progress.
+        var todosDone = 0
+        var todosTotal = 0
+        var currentTodo: String?
+        // From the status line.
+        var cost: Double?
+        var contextPercent: Double?
+        var linesAdded: Int?
+        var linesRemoved: Int?
     }
     private var sessions: [String: LiveSession] = [:]
+    private var t3Project: String?
     private var frontBundleID: String?
     private var t3Focused: AgentKind = .claude
     private var t3Asking: AgentKind?
     private var t3Working: AgentKind?
     private var t3WorkingSince: Date?
-    /// Foreground command of Terminal's selected tab, when Terminal is front.
-    private var terminalCommand: String?
-    /// Grok's turn state for the `agent` process in that tab, from its log.
+    private var t3Title: String?
+    private var t3Subagents = 0
+    private var t3UsageSeen: [AgentKind: PlanUsage] = [:]
+    /// What Terminal's selected tab runs, when Terminal is front.
+    private var terminalTab: TerminalForeground.Process_?
+    private var terminalCommand: String? { terminalTab?.name }
+    /// Grok's turn state for the `agent` process in that tab, from its log,
+    /// and the Grok session id that process runs.
     private var grokState: GrokLog.State?
+    private var grokSessionID: String?
+    private var grokTokens: String?
     private var grokModels: AgentModels?
     private var grokUsageCheckedAt: Date?
     private var shown: Presentation?
     private var t3RefreshInFlight = false
     private var terminalProbeInFlight = false
+    /// A change came in while a read was running: read again after it.
+    private var terminalProbeAgain = false
+    private var lastTerminalProbe = Date.distantPast
+    private var terminalWatcher: TerminalWatcher?
     /// Terminal just came to the front and its tab isn't read yet: keep what
     /// the bar shows instead of guessing (that guess was the Claude flash).
     private var terminalProbePending = false
@@ -51,8 +83,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var tool: String?
         var workStart: Date? = nil
         var lastDuration: TimeInterval? = nil
-        /// Model line for agents whose model we can't change from the bar.
+        /// Model and effort for agents other than Claude.
         var models: AgentModels? = nil
+        var extras = TouchBarController.Extras()
+        /// The session shown, so a background one can be told apart.
+        var sessionKey: String? = nil
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -72,10 +107,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.refreshT3()
         }
+        // Terminal tells us about tab switches as they happen; the timer is
+        // only a slow safety net (and for Grok's log when it sends no hooks).
+        terminalWatcher = TerminalWatcher { [weak self] in self?.probeTerminal() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.probeTerminal()
+            guard let self else { return }
+            if self.terminalWatcher?.isAttached != true { self.terminalWatcher?.attach() }
+            let interval: TimeInterval = self.terminalWatcher?.isAttached == true ? 4 : 1
+            if Date().timeIntervalSince(self.lastTerminalProbe) >= interval { self.probeTerminal() }
         }
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            self?.pruneStaleSessions()
+        }
+        touchBarController.onCycleMode = { [weak self] in self?.cycledMode() }
         refreshT3()
+        pruneStaleSessions()
         reevaluate()
         let server = HookSocketServer(path: Config.socketPath) { [weak self] data in
             DispatchQueue.main.async { self?.handleHookPayload(data) }
@@ -88,67 +134,255 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Hook events
+
     private func handleHookPayload(_ data: Data) {
         guard let event = try? JSONDecoder().decode(HookEvent.self, from: data) else { return }
+        let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
 
-        // From our status line script: plan usage only, not a session event.
+        // From our status line script: plan usage, and this session's cost,
+        // context and changed lines. Not a session event.
         if event.hookEventName == "ClaudeTouchbarStatusLine" {
             if let usage = PlanUsage(statusLinePayload: data) {
                 touchBarController.noteUsage(usage, for: .claude)
             }
+            if let status = raw["status"] as? [String: Any] { noteStatusLine(status) }
             return
         }
 
         // Test hook only: never counts as a session.
         if event.hookEventName == "ClaudeTouchbarDebug" {
+            // "front:<bundle id>" pretends that app came to the front.
+            if event.message == "dump" {
+                let lines = sessions.map { k, s in
+                    "\(k) agent=\(s.agent.displayName) host=\(s.host ?? "-") tty=\(s.tty ?? "-") project=\(s.project ?? "-") status=\(s.status) updated=\(Int(-s.updated.timeIntervalSinceNow))s"
+                }
+                try? lines.joined(separator: "\n").write(to: Config.directory.appendingPathComponent("sessions.txt"), atomically: true, encoding: .utf8)
+                return
+            }
+            if let msg = event.message, msg.hasPrefix("front:") {
+                frontBundleID = String(msg.dropFirst(6))
+                terminalProbePending = false
+                if frontBundleID != AgentKind.terminalBundleID { terminalTab = nil }
+                reevaluate()
+                return
+            }
             touchBarController.debugOpenPicker(event.message ?? "model")
             return
         }
 
-        let sessionID = event.sessionId ?? sessions.max(by: { $0.value.updated < $1.value.updated })?.key
-        if event.hookEventName != "SessionEnd", let sessionID = sessionID {
-            var session = sessions[sessionID] ?? LiveSession(host: nil, status: .ready, tool: nil)
-            if let host = event.touchbarHost { session.host = host }
-            if let transcript = event.transcriptPath {
-                sessionInfo.watch(transcriptPath: transcript)
+        // Without a session id we can't tell whose event it is. (Guessing the
+        // newest session is how Grok's Stop used to mark Claude done.)
+        guard let id = event.sessionId else { return }
+        if event.hookEventName == "SessionEnd" {
+            sessions.removeValue(forKey: id)
+            if !sessions.values.contains(where: { $0.agent == .claude }) { sessionInfo.stop() }
+            reevaluate()
+            return
+        }
+
+        // Only real agent events make a session; anything else (tests, other
+        // tools sharing the socket) would show up as a phantom one.
+        guard Self.sessionEvents.contains(event.hookEventName) else { return }
+        let agent: AgentKind = event.isGrok ? .grok : .claude
+        var s = sessions[id] ?? LiveSession(agent: agent)
+        let before = s.status
+        if let host = event.touchbarHost { s.host = host }
+        if let tty = event.touchbarTTY { s.tty = tty }
+        if let cwd = event.cwd, !cwd.isEmpty { s.project = Self.projectName(cwd) }
+        if let mode = raw["permission_mode"] as? String ?? raw["permissionMode"] as? String { s.mode = mode }
+        // The transcript gives Claude's model and effort. Grok's is another format.
+        if agent == .claude, let transcript = event.transcriptPath {
+            sessionInfo.watch(transcriptPath: transcript)
+        }
+
+        func startWork() {
+            if s.workStart == nil || (s.status != .thinking && s.status != .permission && s.status != .attention) {
+                s.workStart = Date()
+                s.lastDuration = nil
             }
-            switch event.hookEventName {
-            case "SessionStart":
-                session.status = .ready
-            case "UserPromptSubmit", "PreToolUse", "PostToolUse":
-                if session.workStart == nil || (session.status != .thinking && session.status != .permission) {
-                    session.workStart = Date()
-                    session.lastDuration = nil
-                }
-                session.status = .thinking
-            case "PermissionRequest", "Notification":
-                if event.isPermissionRequest {
-                    session.status = .permission
-                    session.tool = event.toolName ?? session.tool
-                }
-            case "Stop":
-                session.status = .done
-                session.tool = nil
-                if let start = session.workStart {
-                    session.lastDuration = Date().timeIntervalSince(start)
-                }
-                session.workStart = nil
-            default:
-                break
-            }
-            session.updated = Date()
-            sessions[sessionID] = session
+            s.status = .thinking
+        }
+        func finish(_ note: String?) {
+            s.status = .done
+            s.tool = nil
+            s.activity = nil
+            s.subagents = 0
+            s.note = note
+            if let start = s.workStart { s.lastDuration = Date().timeIntervalSince(start) }
+            s.workStart = nil
         }
 
         switch event.hookEventName {
-        case "SessionEnd":
-            if let id = event.sessionId { sessions.removeValue(forKey: id) }
-            if sessions.isEmpty { sessionInfo.stop() }
+        case "SessionStart":
+            s.status = .ready
+            s.note = nil
+        case "UserPromptSubmit":
+            startWork()
+            s.note = nil
+            s.activity = nil
+        case "PreToolUse":
+            startWork()
+            s.note = nil
+            let input = raw["tool_input"] as? [String: Any] ?? raw["toolInput"] as? [String: Any] ?? [:]
+            s.activity = Self.activity(tool: event.toolName, input: input)
+            if event.toolName == "TodoWrite", let todos = input["todos"] as? [[String: Any]] {
+                s.todosTotal = todos.count
+                s.todosDone = todos.filter { $0["status"] as? String == "completed" }.count
+                let current = todos.first { $0["status"] as? String == "in_progress" }
+                s.currentTodo = (current?["activeForm"] as? String) ?? (current?["content"] as? String)
+            }
+        case "PostToolUse":
+            startWork()
+        case "PreCompact":
+            startWork()
+            s.note = "Compacting…"
+        case "PostCompact":
+            s.note = nil
+        case "PermissionRequest", "Notification":
+            if event.isPermissionRequest {
+                // Claude's prompt takes Allow/Reject keys from the bar; Grok's
+                // has its own keys, so it only blinks.
+                s.status = agent == .claude ? .permission : .attention
+                s.tool = event.toolName ?? s.tool
+            }
+        case "Stop":
+            finish(nil)
+        case "StopFailure":
+            finish("Failed · " + Self.words(event.errorType ?? "error"))
+        case "StopCancelled":
+            finish(event.reason == "permission_rejected" ? "Rejected" : "Stopped")
+        case "SubagentStart":
+            if agent == .claude { s.subagents += 1 }
+        case "SubagentStop":
+            if agent == .claude { s.subagents = max(0, s.subagents - 1) }
         default:
             break
         }
+        s.updated = Date()
+        sessions[id] = s
+
+        // A session you're not looking at finished or needs you: a nudge, and
+        // the badge on the icon says how many.
+        if id != shown?.sessionKey, s.status != before,
+           before == .thinking, s.status == .done || s.status == .permission || s.status == .attention {
+            ActivityLog.write("background \(agent.displayName) \(s.status)")
+            Haptics.nudge(times: s.status == .done ? 1 : 2)
+        }
         reevaluate()
     }
+
+    /// Cost, context and changed lines from Claude Code's status line input.
+    private func noteStatusLine(_ status: [String: Any]) {
+        guard let id = status["session_id"] as? String, var s = sessions[id] else { return }
+        let cost = status["cost"] as? [String: Any]
+        s.cost = (cost?["total_cost_usd"] as? NSNumber)?.doubleValue ?? s.cost
+        s.linesAdded = (cost?["total_lines_added"] as? NSNumber)?.intValue ?? s.linesAdded
+        s.linesRemoved = (cost?["total_lines_removed"] as? NSNumber)?.intValue ?? s.linesRemoved
+        if let ctx = status["context_window"] as? [String: Any] {
+            if let used = (ctx["used_percentage"] as? NSNumber)?.doubleValue {
+                s.contextPercent = used
+            } else if let size = (ctx["context_window_size"] as? NSNumber)?.doubleValue, size > 0,
+                      let current = ctx["current_usage"] as? [String: Any] {
+                let tokens = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+                    .compactMap { (current[$0] as? NSNumber)?.doubleValue }.reduce(0, +)
+                s.contextPercent = tokens / size * 100
+            }
+        }
+        sessions[id] = s
+        reevaluate()
+    }
+
+    /// "$ npm test", "Edit · AppDelegate.swift", "github · create_issue".
+    private static func activity(tool: String?, input: [String: Any]) -> String? {
+        guard let tool else { return nil }
+        func file(_ key: String) -> String? {
+            (input[key] as? String).map { ($0 as NSString).lastPathComponent }
+        }
+        switch tool {
+        case "Bash":
+            let cmd = (input["description"] as? String) ?? (input["command"] as? String).map { "$ " + $0 }
+            return cmd
+        case "Edit", "MultiEdit", "Write", "NotebookEdit":
+            return file("file_path").map { "Edit · " + $0 } ?? "Editing"
+        case "Read":
+            return file("file_path").map { "Read · " + $0 } ?? "Reading"
+        case "Grep", "Glob":
+            return (input["pattern"] as? String).map { "Search · " + $0 } ?? "Searching"
+        case "WebFetch":
+            return (input["url"] as? String).flatMap { URL(string: $0)?.host }.map { "Web · " + $0 } ?? "Web"
+        case "WebSearch":
+            return (input["query"] as? String).map { "Web · " + $0 } ?? "Web"
+        case "Task", "Agent":
+            return (input["description"] as? String).map { "Agent · " + $0 } ?? "Agent"
+        case "TodoWrite":
+            return nil
+        default:
+            if tool.hasPrefix("mcp__") { return TouchBarController.toolLabel(tool) }
+            return tool
+        }
+    }
+
+    private static let sessionEvents: Set<String> = [
+        "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreCompact", "PostCompact",
+        "PermissionRequest", "Notification", "Stop", "StopFailure", "StopCancelled",
+        "SubagentStart", "SubagentStop",
+    ]
+
+    private static var projectNames: [String: String] = [:]
+
+    /// The repository's folder name, not the folder the shell is in: a
+    /// session in ~/app/Sources/Foo is still "app".
+    private static func projectName(_ cwd: String) -> String {
+        if let known = projectNames[cwd] { return known }
+        let fm = FileManager.default
+        var dir = cwd
+        var name = (cwd as NSString).lastPathComponent
+        while dir != "/" && !dir.isEmpty {
+            if fm.fileExists(atPath: dir + "/.git") {
+                name = (dir as NSString).lastPathComponent
+                break
+            }
+            dir = (dir as NSString).deletingLastPathComponent
+        }
+        projectNames[cwd] = name
+        return name
+    }
+
+    /// "rate_limit" → "rate limit".
+    private static func words(_ id: String) -> String { id.replacingOccurrences(of: "_", with: " ") }
+
+    /// Claude cycles modes with Shift+Tab: default → acceptEdits → plan → back
+    /// (bypassPermissions joins the cycle when it was allowed at start). Show
+    /// the next mode right away; the next hook confirms it.
+    private func cycledMode() {
+        guard let key = shown?.sessionKey, var s = sessions[key], s.agent == .claude else { return }
+        let order = ["default", "acceptEdits", "plan"]
+        let now = s.mode ?? "default"
+        s.mode = order[((order.firstIndex(of: now) ?? -1) + 1) % order.count]
+        sessions[key] = s
+        reevaluate()
+    }
+
+    /// A session that crashed sends no SessionEnd: drop it after a while.
+    private func pruneStaleSessions() {
+        // The relay caches each session's terminal by process id: drop the
+        // ones whose process is gone (a later process may reuse the id).
+        let ttyDir = Config.directory.appendingPathComponent("tty")
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: ttyDir.path)) ?? [] {
+            if let pid = Int32(name), kill(pid, 0) != 0, errno == ESRCH {
+                try? FileManager.default.removeItem(at: ttyDir.appendingPathComponent(name))
+            }
+        }
+        let now = Date()
+        let before = sessions.count
+        sessions = sessions.filter { _, s in
+            now.timeIntervalSince(s.updated) < (s.status == .thinking ? 2 * 3600 : 8 * 3600)
+        }
+        if sessions.count != before { reevaluate() }
+    }
+
+    // MARK: - Front app, T3 and Terminal
 
     @objc private func frontAppChanged(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
@@ -158,8 +392,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             probeTerminal()
         } else {
             terminalProbePending = false
-            terminalCommand = nil
+            terminalTab = nil
             grokState = nil
+            grokSessionID = nil
         }
         reevaluate()
     }
@@ -172,16 +407,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.t3RefreshInFlight = false
-                let focusChanged = snap.focused != self.t3Focused || snap.asking != self.t3Asking
-                let workChanged = snap.working != self.t3Working
+                let changed = snap.focused != self.t3Focused || snap.asking != self.t3Asking
+                    || snap.working != self.t3Working || snap.title != self.t3Title
+                    || snap.subagents != self.t3Subagents || snap.project != self.t3Project
                 self.t3Focused = snap.focused
                 self.t3Asking = snap.asking
                 self.t3Working = snap.working
                 self.t3WorkingSince = snap.workingSince
-                for (agent, plan) in snap.usage {
+                self.t3Title = snap.title
+                self.t3Project = snap.project
+                self.t3Subagents = snap.subagents
+                // Only T3's news: re-sending the same numbers would undo the
+                // newer ones Claude's status line brought in meanwhile.
+                for (agent, plan) in snap.usage where self.t3UsageSeen[agent] != plan {
+                    self.t3UsageSeen[agent] = plan
                     self.touchBarController.noteUsage(plan, for: agent)
                 }
-                if focusChanged || workChanged || self.shown == nil { self.reevaluate() }
+                if changed || self.shown == nil { self.reevaluate() }
             }
         }
     }
@@ -194,37 +436,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             terminalProbePending = false
             return
         }
-        guard !terminalProbeInFlight else { return }
+        guard !terminalProbeInFlight else { terminalProbeAgain = true; return }
         terminalProbeInFlight = true
+        lastTerminalProbe = Date()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let proc = TerminalForeground.command()
-            let grok = proc.flatMap { $0.name == "agent" ? GrokLog.state(pid: $0.pid) : nil }
-            let grokModels = grok == nil ? nil : AgentModels.grok()
+            let tab = TerminalForeground.command()
+            let isGrok = tab?.name == "agent"
+            let grok = isGrok ? tab.map { GrokLog.state(pid: $0.pid) } : nil
+            let sid = isGrok ? tab.flatMap { GrokLog.sessionID(pid: $0.pid) } : nil
+            let tokens = sid.flatMap { GrokLog.tokensLabel(session: $0) }
+            let grokModels = isGrok ? AgentModels.grok() : nil
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.terminalProbeInFlight = false
+                if self.terminalProbeAgain {
+                    self.terminalProbeAgain = false
+                    DispatchQueue.main.async { self.probeTerminal() }
+                }
                 // Terminal went to the back while we were reading: drop it.
                 guard self.frontBundleID == AgentKind.terminalBundleID else { return }
                 let wasPending = self.terminalProbePending
                 self.terminalProbePending = false
-                let changed = proc?.name != self.terminalCommand || grok != self.grokState
-                    || grokModels != self.grokModels
-                self.terminalCommand = proc?.name
+                let changed = tab != self.terminalTab || grok != self.grokState || sid != self.grokSessionID
+                    || tokens != self.grokTokens || grokModels != self.grokModels
+                self.terminalTab = tab
                 self.grokState = grok
+                self.grokSessionID = sid
+                self.grokTokens = tokens
                 self.grokModels = grokModels
-                if grok != nil { self.refreshGrokUsageIfDue() }
+                if isGrok { self.refreshGrokUsageIfDue() }
                 if changed || wasPending { self.reevaluate() }
             }
         }
     }
 
-    /// Permission wins, then an agent that is waiting on you, then whichever
-    /// agent window is in front. A Claude session running in the background
-    /// stays off the bar.
+    // MARK: - What the bar shows
+
+    /// Needs-you wins, then whichever agent is in front. A session running
+    /// in the background only shows as the badge on the icon.
     private func reevaluate() {
         if terminalProbePending && frontBundleID == AgentKind.terminalBundleID { return }
         let next = choosePresentation()
         writeStateLine(next)
+        updateBackgroundBadge(shownKey: next?.sessionKey)
+        touchBarController.setSessions(Prefs.get(.showSessionSwitcher) ? sessionChoices(shown: next) : [])
         if next != nil {
             pendingHide?.cancel()
             pendingHide = nil
@@ -245,70 +500,243 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
             return
         }
+        let changedWhat = next?.agent != shown?.agent || next?.status != shown?.status || next?.host != shown?.host
         shown = next
         if let next {
-            ActivityLog.write("show \(next.agent.displayName) \(next.status) host=\(next.host ?? "-")")
+            if changedWhat {
+                ActivityLog.write("show \(next.agent.displayName) \(next.status) host=\(next.host ?? "-")")
+            }
             watchingItem?.title = "Showing \(next.agent.displayName)"
             touchBarController.present(agent: next.agent, status: next.status, host: next.host, tool: next.tool,
                                        workStart: next.workStart, lastDuration: next.lastDuration,
-                                       models: next.models)
-        } else {
-            ActivityLog.write("hide icon")
-            watchingItem?.title = "Waiting for a focused agent"
-            touchBarController.hideTrayIcon()
+                                       models: next.models, extras: next.extras)
         }
     }
 
     private func choosePresentation() -> Presentation? {
-        if let session = sessions.values.filter({ $0.status == .permission }).max(by: { $0.updated < $1.updated }) {
-            return Presentation(agent: .claude, status: .permission, host: session.host, tool: session.tool,
-                                workStart: session.workStart)
+        // Someone needs you, anywhere: Claude's prompt (answerable from the
+        // bar), then Grok's, then T3 waiting on an answer or an approval.
+        if let (id, s) = newest(where: { $0.agent == .claude && $0.status == .permission }) {
+            return present(id, s)
+        }
+        if let (id, s) = newest(where: { $0.agent == .grok && $0.status == .attention }) {
+            return present(id, s)
         }
         if let asking = t3Asking {
             return Presentation(agent: asking, status: .attention, host: AgentKind.t3BundleID, tool: nil)
         }
-        guard let front = frontBundleID else { return nil }
+        guard let front = frontBundleID else { return fallback() }
 
-        // Terminal's selected tab runs Grok's `agent`: show Grok (it shares
-        // Cursor's cube), even if a Claude session lives in another tab of the
-        // same app. Its turns come from Grok's log, matched by pid.
-        if front == AgentKind.terminalBundleID, terminalCommand == "agent" {
-            let g = grokState ?? GrokLog.State()
-            let status: TouchBarController.Status = g.working ? .thinking : (g.lastDuration != nil ? .done : .ready)
-            return Presentation(agent: .grok, status: status, host: front, tool: nil,
-                                workStart: g.workStart, lastDuration: g.lastDuration, models: grokModels)
-        }
-        // A Terminal tab at a plain shell prompt runs no agent: don't show a
-        // Claude session that lives in another tab.
-        if front == AgentKind.terminalBundleID, let cmd = terminalCommand, Self.shells.contains(cmd) {
-            return nil
-        }
-        if let session = newestSession(hostedBy: front) {
-            return Presentation(agent: .claude, status: session.status, host: session.host, tool: session.tool,
-                                workStart: session.workStart, lastDuration: session.lastDuration)
+        if front == AgentKind.terminalBundleID {
+            guard let tab = terminalTab else { return fallback() }
+            // A tab at a plain shell prompt runs no agent of its own.
+            if Self.shells.contains(tab.name) { return fallback() }
+            if tab.name == "agent" { return presentGrokTab() }
+            // Claude in this tab: the session whose hooks came from its tty.
+            if let (id, s) = newest(where: { $0.agent == .claude && $0.tty == tab.tty }) {
+                return present(id, s)
+            }
+            // Hooks from an older relay carry no tty: fall back to the app.
+            if tab.name == "claude", let (id, s) = newest(where: { $0.agent == .claude && $0.tty == nil && $0.host == front }) {
+                return present(id, s)
+            }
+            // Claude runs here but hasn't sent a hook since we started.
+            if tab.name == "claude" {
+                return Presentation(agent: .claude, status: .ready, host: front, tool: nil)
+            }
+            return fallback()
         }
         if front == AgentKind.t3BundleID {
             // T3's turn table is the record of a live turn; the stream-json
             // Claude it launches can report Stop mid-turn.
             let working = t3Working == t3Focused
+            var extras = TouchBarController.Extras()
+            // The project and the first words of the thread title: enough to
+            // know which one it is, without the whole title.
+            let named = Prefs.get(.showSessionName)
+            extras.detail = Self.join([named ? t3Project.map { Self.clip($0, 16) } : nil,
+                                       named ? t3Title.map { Self.firstWords($0, 14) } : nil,
+                                       t3Subagents > 0 ? "\(t3Subagents) agents" : nil])
+            extras.focus = .t3
             if t3Focused == .claude,
-               let session = sessions.values
-                .filter({ $0.host == nil || $0.host == front })
-                .max(by: { $0.updated < $1.updated }) {
-                let status: TouchBarController.Status = working ? .thinking : session.status
-                return Presentation(agent: .claude, status: status, host: session.host ?? front, tool: session.tool,
-                                    workStart: working ? t3WorkingSince : session.workStart,
-                                    lastDuration: session.lastDuration)
+               let (id, s) = newest(where: { $0.agent == .claude && ($0.host == nil || $0.host == front) }) {
+                var p = present(id, s)
+                if working {
+                    p.status = .thinking
+                    p.workStart = t3WorkingSince
+                }
+                p.host = s.host ?? front
+                p.extras.detail = extras.detail
+                p.extras.focus = .t3
+                return p
             }
             return Presentation(agent: t3Focused, status: working ? .thinking : .ready, host: front, tool: nil,
-                                workStart: working ? t3WorkingSince : nil)
+                                workStart: working ? t3WorkingSince : nil, extras: extras)
         }
-        // The Cursor window shows Cursor's cube. A Claude session hosted in
-        // that window is handled by hostedBy above and keeps the Claude glyph.
+        // Claude or Grok running in this app's own terminal (Cursor, VS Code…).
+        if let (id, s) = newest(where: { $0.host == front }) {
+            return present(id, s)
+        }
+        // The Cursor window shows Cursor's cube.
         if front == AgentKind.cursorBundleID {
             return Presentation(agent: .cursor, status: .ready, host: front, tool: nil)
         }
-        return nil
+        return fallback()
+    }
+
+    /// The front app runs no agent (Chrome, Finder…): stay on the bar anyway.
+    /// The Control Strip icon and the expanded bar are system-wide, so they
+    /// can stay over any app. Keep the session you last saw, with its live
+    /// state; else one that's working; else the newest one.
+    private func fallback() -> Presentation? {
+        if let key = shown?.sessionKey, let s = sessions[key] {
+            var p = present(key, s)
+            if s.agent == .grok { p.models = shown?.models; p.extras.detail = shown?.extras.detail }
+            return p
+        }
+        if let shown, shown.sessionKey == nil || sessions[shown.sessionKey!] == nil,
+           shown.agent != .claude || shown.host == AgentKind.t3BundleID {
+            // T3, Cursor, or Grok read from its log: keep what was shown.
+            if shown.host == AgentKind.t3BundleID, let t3 = t3Fallback() { return t3 }
+            return shown
+        }
+        if let (id, s) = newest(where: { $0.status == .thinking }) { return present(id, s) }
+        if let (id, s) = newest(where: { _ in true }) { return present(id, s) }
+        return t3Fallback()
+    }
+
+    private func t3Fallback() -> Presentation? {
+        guard t3Working != nil || shown?.host == AgentKind.t3BundleID else { return nil }
+        let working = t3Working == t3Focused
+        return Presentation(agent: t3Focused, status: working ? .thinking : .done, host: AgentKind.t3BundleID,
+                            tool: nil, workStart: working ? t3WorkingSince : nil)
+    }
+
+    /// Grok in Terminal's selected tab. Its hooks are exact (and know about
+    /// permission prompts); its log fills in when no hook was seen yet.
+    private func presentGrokTab() -> Presentation {
+        var extras = TouchBarController.Extras()
+        extras.detail = grokTokens
+        if let sid = grokSessionID, let s = sessions[sid] {
+            var p = present(sid, s)
+            p.models = grokModels
+            p.extras.detail = grokTokens
+            return p
+        }
+        let g = grokState ?? GrokLog.State()
+        let status: TouchBarController.Status = g.working ? .thinking : (g.lastDuration != nil ? .done : .ready)
+        return Presentation(agent: .grok, status: status, host: AgentKind.terminalBundleID, tool: nil,
+                            workStart: g.workStart, lastDuration: g.lastDuration, models: grokModels,
+                            extras: extras, sessionKey: grokSessionID)
+    }
+
+    private func present(_ id: String, _ s: LiveSession) -> Presentation {
+        var extras = TouchBarController.Extras()
+        extras.note = s.note
+        if s.agent == .claude {
+            let todos = s.todosTotal > 0 && s.todosDone < s.todosTotal
+                ? "\(s.todosDone)/\(s.todosTotal)" + (s.currentTodo.map { " · " + Self.clip($0, 16) } ?? "")
+                : nil
+            let numbers = Prefs.get(.showCost) ? Self.join([
+                s.contextPercent.map { "ctx \(Int($0.rounded()))%" },
+                s.cost.map { String(format: "$%.2f", $0) },
+                (s.linesAdded ?? 0) + (s.linesRemoved ?? 0) > 0 ? "+\(s.linesAdded ?? 0) −\(s.linesRemoved ?? 0)" : nil,
+            ]) : nil
+            // The project name, then (while working) what it's doing.
+            let busy = s.status == .thinking
+            let doing = busy && Prefs.get(.showActivity) ? (todos ?? s.activity.map { Self.clip($0, 20) }) : nil
+            extras.detail = Self.join([
+                Prefs.get(.showSessionName) ? s.project.map { Self.clip($0, 16) } : nil,
+                doing,
+                busy ? nil : numbers,
+                s.subagents > 0 ? "\(s.subagents) agent\(s.subagents == 1 ? "" : "s")" : nil,
+            ])
+            if Prefs.get(.showModeButton) { extras.mode = s.mode }
+            if Prefs.get(.showCompactButton) { extras.contextPercent = s.contextPercent }
+        }
+        extras.tty = s.tty
+        extras.focus = .session(host: s.host, tty: s.tty)
+        if s.agent == .grok, extras.detail == nil { extras.detail = s.project.map { Self.clip($0, 16) } }
+        return Presentation(agent: s.agent, status: s.status, host: s.host, tool: s.tool,
+                            workStart: s.workStart, lastDuration: s.lastDuration,
+                            extras: extras, sessionKey: id)
+    }
+
+    private func newest(where match: (LiveSession) -> Bool) -> (String, LiveSession)? {
+        sessions.filter { match($0.value) }.max(by: { $0.value.updated < $1.value.updated }).map { ($0.key, $0.value) }
+    }
+
+    /// Every live session, for the switcher: needs-you first, then working,
+    /// then the most recent.
+    private func sessionChoices(shown: Presentation?) -> [TouchBarController.SessionChoice] {
+        func rank(_ st: TouchBarController.Status) -> Int {
+            switch st {
+            case .permission, .attention: return 0
+            case .thinking: return 1
+            default: return 2
+            }
+        }
+        var out: [(rank: Int, updated: Date, choice: TouchBarController.SessionChoice)] = []
+        for (key, s) in sessions {
+            // T3's own Claude runs show up as the T3 entry below.
+            if s.host == AgentKind.t3BundleID { continue }
+            let name = s.project ?? s.agent.displayName
+            out.append((rank(s.status), s.updated, .init(
+                key: key, title: name, agent: s.agent, status: s.status,
+                focus: .session(host: s.host, tty: s.tty), isShown: key == shown?.sessionKey)))
+        }
+        if let title = t3Title {
+            let st: TouchBarController.Status = t3Asking != nil ? .attention : (t3Working != nil ? .thinking : .done)
+            let name = Self.join([t3Project.map { Self.clip($0, 14) }, Self.firstWords(title, 12)]) ?? "T3"
+            out.append((rank(st), Date.distantPast, .init(
+                key: "t3", title: name, agent: t3Focused, status: st, focus: .t3,
+                isShown: shown?.host == AgentKind.t3BundleID)))
+        }
+        return out.sorted { ($0.rank, $1.updated) < ($1.rank, $0.updated) }.map(\.choice)
+    }
+
+    @objc private func togglePref(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let key = Prefs.Key(rawValue: raw) else { return }
+        Prefs.toggle(key)
+        sender.state = Prefs.get(key) ? .on : .off
+        reevaluate()
+    }
+
+    /// Sessions working or waiting on you, other than the one shown.
+    private func updateBackgroundBadge(shownKey: String?) {
+        var count = 0
+        var needsYou = false
+        for (key, s) in sessions where key != shownKey {
+            let st: TouchBarController.Status = s.status
+            if st == .thinking { count += 1 }
+            if st == .permission || st == .attention { count += 1; needsYou = true }
+        }
+        if frontBundleID != AgentKind.t3BundleID {
+            if t3Working != nil { count += 1 }
+            if t3Asking != nil && shown?.host != AgentKind.t3BundleID { needsYou = true }
+        }
+        touchBarController.setBackground(count: count, needsYou: needsYou)
+    }
+
+    private static func clip(_ s: String, _ n: Int) -> String {
+        let one = s.replacingOccurrences(of: "\n", with: " ")
+        return one.count > n ? one.prefix(n - 1) + "…" : one
+    }
+
+    /// "Brand Later Follow-Up Scheduling" → "Brand Later…": whole words only.
+    private static func firstWords(_ s: String, _ n: Int) -> String {
+        guard s.count > n else { return s }
+        var out = ""
+        for word in s.split(separator: " ") {
+            if out.count + word.count + 1 > n { break }
+            out += (out.isEmpty ? "" : " ") + word
+        }
+        return (out.isEmpty ? String(s.prefix(n - 1)) : out) + "…"
+    }
+
+    private static func join(_ parts: [String?]) -> String? {
+        let kept = parts.compactMap { $0 }.filter { !$0.isEmpty }
+        return kept.isEmpty ? nil : kept.joined(separator: " · ")
     }
 
     private static let shells: Set<String> = ["zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "login"]
@@ -326,23 +754,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// One line describing what the bar should show, rewritten on every
     /// reevaluate, to compare against `screencapture -b`.
+    private var lastStateLine = ""
+
+    /// For checking from a terminal. Written only when it changes.
     private func writeStateLine(_ p: Presentation?) {
-        let line = [
-            ActivityLog.stamp.string(from: Date()),
+        let body = [
             "front=\(frontBundleID ?? "-")",
             "tab=\(terminalCommand ?? "-")",
             "t3=\(t3Focused.displayName)\(t3Working != nil ? "+running" : "")",
             p.map { "show=\($0.agent.displayName) \($0.status)" } ?? "show=none",
-        ].joined(separator: " ") + "\n"
+        ].joined(separator: " ")
+        guard body != lastStateLine else { return }
+        lastStateLine = body
+        let line = ActivityLog.stamp.string(from: Date()) + " " + body + "\n"
         try? line.write(to: Config.directory.appendingPathComponent("state.txt"), atomically: true, encoding: .utf8)
-    }
-
-    /// Newest Claude session whose hook named this app. `nil` matches a
-    /// session that never reported a host (T3's launcher often doesn't).
-    private func newestSession(hostedBy bundle: String?) -> LiveSession? {
-        sessions.values
-            .filter { bundle == nil ? $0.host == nil : $0.host == bundle }
-            .max(by: { $0.updated < $1.updated })
     }
 
     private func setUpMenuBarItem() {
@@ -352,6 +777,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let watching = NSMenuItem(title: "Waiting for a focused agent", action: nil, keyEquivalent: "")
         menu.addItem(watching)
         watchingItem = watching
+        menu.addItem(.separator())
+        let showHeader = NSMenuItem(title: "Show on the Touch Bar", action: nil, keyEquivalent: "")
+        showHeader.isEnabled = false
+        menu.addItem(showHeader)
+        for key in Prefs.Key.allCases {
+            let toggle = NSMenuItem(title: key.title, action: #selector(togglePref(_:)), keyEquivalent: "")
+            toggle.target = self
+            toggle.representedObject = key.rawValue
+            toggle.state = Prefs.get(key) ? .on : .off
+            toggle.indentationLevel = 1
+            menu.addItem(toggle)
+        }
         menu.addItem(.separator())
         let logItem = NSMenuItem(title: "Show Activity Log", action: #selector(showActivityLog), keyEquivalent: "l")
         logItem.target = self

@@ -115,7 +115,19 @@ enum UsageColors {
 /// The usage button's icon: two rings, like a tiny activity gauge.
 /// Outer ring = 5-hour window, inner ring = week.
 enum UsageRing {
+    /// The last ring drawn: the same numbers give back the same image, so a
+    /// once-a-second refresh draws nothing.
+    private static var cache: (key: String, image: NSImage)?
+
     static func image(_ usage: PlanUsage?, accent: NSColor = UsageColors.coral) -> NSImage {
+        let key = "\(usage?.fiveHour?.currentPercent ?? -1)|\(usage?.sevenDay?.currentPercent ?? -1)|\(accent)"
+        if let cache, cache.key == key { return cache.image }
+        let image = draw(usage, accent: accent)
+        cache = (key, image)
+        return image
+    }
+
+    private static func draw(_ usage: PlanUsage?, accent: NSColor) -> NSImage {
         let size = NSSize(width: 24, height: 24)
         let image = NSImage(size: size, flipped: false) { rect in
             let center = NSPoint(x: rect.midX, y: rect.midY)

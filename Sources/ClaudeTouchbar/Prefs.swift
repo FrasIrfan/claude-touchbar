@@ -1,0 +1,34 @@
+import Foundation
+
+/// What the bar shows, switched from the menu bar menu. Kept in UserDefaults.
+enum Prefs {
+    enum Key: String, CaseIterable {
+        case showSessionName, showActivity, showCost, showModeButton, showCompactButton, showSessionSwitcher
+
+        var title: String {
+            switch self {
+            case .showSessionName: return "Session name"
+            case .showActivity: return "What it's doing"
+            case .showCost: return "Cost and context"
+            case .showModeButton: return "Permission mode button"
+            case .showCompactButton: return "Compact button (context 70%+)"
+            case .showSessionSwitcher: return "Session switcher"
+            }
+        }
+
+        var defaultValue: Bool {
+            switch self {
+            case .showSessionName, .showActivity, .showSessionSwitcher: return true
+            case .showCost, .showModeButton, .showCompactButton: return false
+            }
+        }
+    }
+
+    static func get(_ key: Key) -> Bool {
+        UserDefaults.standard.object(forKey: key.rawValue) as? Bool ?? key.defaultValue
+    }
+
+    static func toggle(_ key: Key) {
+        UserDefaults.standard.set(!get(key), forKey: key.rawValue)
+    }
+}

@@ -19,6 +19,11 @@ final class ClaudeGlyphView: NSView {
     /// Letter for agents without a mark of their own, and their spinner.
     private let letter = CATextLayer()
     private let spinner = CAShapeLayer()
+    /// Count of other sessions working or waiting, top right.
+    private let badge = CAShapeLayer()
+    private let badgeText = CATextLayer()
+    private var badgeCount = 0
+    private var badgeAlert = false
     private var configuredSize: NSSize = .zero
 
     // Motion, matching the old timer's speeds: one turn in about 44 s for
@@ -40,6 +45,12 @@ final class ClaudeGlyphView: NSView {
         turner.addSublayer(mark)
         root.addSublayer(letter)
         root.addSublayer(spinner)
+        root.addSublayer(badge)
+        badge.addSublayer(badgeText)
+        badge.contentsScale = 2
+        badgeText.contentsScale = 2
+        badgeText.alignmentMode = .center
+        badge.isHidden = true
         letter.alignmentMode = .center
         configure()
     }
@@ -72,6 +83,7 @@ final class ClaudeGlyphView: NSView {
         }
         root.removeAllAnimations()
         root.opacity = 1
+        layoutBadge()
         letter.isHidden = true
         spinner.isHidden = true
         mark.isHidden = false
@@ -143,6 +155,42 @@ final class ClaudeGlyphView: NSView {
             blink.repeatCount = .infinity
             blink.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             root.add(blink, forKey: "blink")
+        }
+    }
+
+    /// Other sessions working (grey) or needing you (red): a small number.
+    func setBadge(_ count: Int, alert: Bool) {
+        badgeCount = count
+        badgeAlert = alert
+        layoutBadge()
+    }
+
+    private func layoutBadge() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        badge.isHidden = badgeCount <= 0
+        guard badgeCount > 0 else { return }
+        let d: CGFloat = 13
+        badge.frame = CGRect(x: bounds.maxX - d, y: bounds.maxY - d, width: d, height: d)
+        badge.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: d, height: d), transform: nil)
+        badge.fillColor = (badgeAlert ? NSColor(srgbRed: 0.93, green: 0.30, blue: 0.26, alpha: 1)
+                                      : NSColor(white: 0.42, alpha: 1)).cgColor
+        let font = NSFont.systemFont(ofSize: 9, weight: .bold)
+        badgeText.string = NSAttributedString(string: badgeCount > 9 ? "9+" : "\(badgeCount)",
+                                              attributes: [.font: font, .foregroundColor: NSColor.white])
+        let h = ceil(font.ascender - font.descender)
+        badgeText.frame = CGRect(x: 0, y: (d - h) / 2, width: d, height: h)
+        // Pulse when one needs you.
+        badge.removeAllAnimations()
+        if badgeAlert {
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 1.0
+            pulse.toValue = 0.45
+            pulse.duration = 0.65
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            badge.add(pulse, forKey: "pulse")
         }
     }
 

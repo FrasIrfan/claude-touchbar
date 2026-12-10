@@ -9,7 +9,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var touchBarController = TouchBarController(sessionInfo: sessionInfo)
     private var socketServer: HookSocketServer?
     private var statusItem: NSStatusItem?
-    private var activeSessions: Set<String> = []
+    private var watchingItem: NSMenuItem?
+
+    /// One Claude Code session. Other agents don't send these hooks; they
+    /// show up from the focused window or from T3 waiting on input.
+    private struct LiveSession {
+        var host: String?
+        var status: TouchBarController.Status
+        var tool: String?
+        var updated = Date()
+        /// When this session's current piece of work began, and how long the
+        /// last one took. Kept here so switching tabs doesn't restart the timer.
+        var workStart: Date?
+        var lastDuration: TimeInterval?
+    }
+    private var sessions: [String: LiveSession] = [:]
+    private var frontBundleID: String?
+    private var t3Focused: AgentKind = .claude
+    private var t3Asking: AgentKind?
+    private var t3Working: AgentKind?
+    private var t3WorkingSince: Date?
+    /// Foreground command of Terminal's selected tab, when Terminal is front.
+    private var terminalCommand: String?
+    /// Grok's turn state for the `agent` process in that tab, from its log.
+    private var grokState: GrokLog.State?
+    private var grokModel: String?
+    private var shown: Presentation?
+    private var t3RefreshInFlight = false
+
+    private struct Presentation: Equatable {
+        var agent: AgentKind
+        var status: TouchBarController.Status
+        var host: String?
+        var tool: String?
+        var workStart: Date? = nil
+        var lastDuration: TimeInterval? = nil
+        /// Model line for agents whose model we can't change from the bar.
+        var detail: String? = nil
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setUpMenuBarItem()
@@ -21,6 +58,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                              atomically: true, encoding: .utf8)
         }.fire()
         try? FileManager.default.createDirectory(at: Config.directory, withIntermediateDirectories: true)
+        frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(frontAppChanged(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.refreshT3()
+        }
+        refreshT3()
+        reevaluate()
         let server = HookSocketServer(path: Config.socketPath) { [weak self] data in
             DispatchQueue.main.async { self?.handleHookPayload(data) }
         }
@@ -37,56 +83,204 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // From our status line script: plan usage only, not a session event.
         if event.hookEventName == "ClaudeTouchbarStatusLine" {
-            if let usage = PlanUsage(statusLinePayload: data) { touchBarController.updateUsage(usage) }
+            if let usage = PlanUsage(statusLinePayload: data) {
+                touchBarController.noteUsage(usage, for: .claude)
+            }
             return
         }
 
-        // Any event from a session means it's alive (covers sessions that
-        // started before Claude Touchbar was launched).
-        if event.hookEventName != "SessionEnd", let id = event.sessionId {
-            activeSessions.insert(id)
-            if let host = event.touchbarHost { touchBarController.hostApp = host }
-            // Follow the most recently active session's transcript for model + effort.
+        // Test hook only: never counts as a session.
+        if event.hookEventName == "ClaudeTouchbarDebug" {
+            touchBarController.debugOpenPicker(event.message ?? "model")
+            return
+        }
+
+        let sessionID = event.sessionId ?? sessions.max(by: { $0.value.updated < $1.value.updated })?.key
+        if event.hookEventName != "SessionEnd", let sessionID = sessionID {
+            var session = sessions[sessionID] ?? LiveSession(host: nil, status: .ready, tool: nil)
+            if let host = event.touchbarHost { session.host = host }
             if let transcript = event.transcriptPath {
                 sessionInfo.watch(transcriptPath: transcript)
             }
+            switch event.hookEventName {
+            case "SessionStart":
+                session.status = .ready
+            case "UserPromptSubmit", "PreToolUse", "PostToolUse":
+                if session.workStart == nil || (session.status != .thinking && session.status != .permission) {
+                    session.workStart = Date()
+                    session.lastDuration = nil
+                }
+                session.status = .thinking
+            case "PermissionRequest", "Notification":
+                if event.isPermissionRequest {
+                    session.status = .permission
+                    session.tool = event.toolName ?? session.tool
+                }
+            case "Stop":
+                session.status = .done
+                session.tool = nil
+                if let start = session.workStart {
+                    session.lastDuration = Date().timeIntervalSince(start)
+                }
+                session.workStart = nil
+            default:
+                break
+            }
+            session.updated = Date()
+            sessions[sessionID] = session
         }
 
         switch event.hookEventName {
-        case "SessionStart":
-            touchBarController.setStatus(.ready)
         case "SessionEnd":
-            if let id = event.sessionId { activeSessions.remove(id) }
-        case "UserPromptSubmit", "PreToolUse", "PostToolUse":
-            touchBarController.setStatus(.thinking)
-        case "PermissionRequest", "Notification":
-            if event.isPermissionRequest {
-                if let tool = event.toolName { touchBarController.permissionTool = tool }
-                touchBarController.setStatus(.permission)
-            }
-        case "Stop":
-            touchBarController.setStatus(.done)
-        case "ClaudeTouchbarDebug":
-            // Local-only test hook: open a picker without tapping the bar.
-            touchBarController.debugOpenPicker(event.message ?? "model")
-            return
+            if let id = event.sessionId { sessions.removeValue(forKey: id) }
+            if sessions.isEmpty { sessionInfo.stop() }
         default:
             break
         }
+        reevaluate()
+    }
 
-        if activeSessions.isEmpty {
-            sessionInfo.stop()
-            touchBarController.hideTrayIcon()
-        } else {
-            touchBarController.showTrayIcon()
+    @objc private func frontAppChanged(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        frontBundleID = app?.bundleIdentifier ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if frontBundleID != AgentKind.terminalBundleID { terminalCommand = nil; grokState = nil }
+        reevaluate()
+        refreshT3()
+    }
+
+    private func refreshT3() {
+        guard !t3RefreshInFlight else { return }
+        t3RefreshInFlight = true
+        // Read on the main thread; the hop below must not touch self's state.
+        let front = frontBundleID
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let snap = T3Bridge.snapshot()
+            // Tab switches don't change the front app, so poll the tty here.
+            let proc = front == AgentKind.terminalBundleID ? TerminalForeground.command() : nil
+            let cmd = proc?.name
+            let grok = proc.flatMap { $0.name == "agent" ? GrokLog.state(pid: $0.pid) : nil }
+            let grokModel = grok == nil ? nil : GrokLog.modelLabel()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.t3RefreshInFlight = false
+                let focusChanged = snap.focused != self.t3Focused || snap.asking != self.t3Asking
+                let workChanged = snap.working != self.t3Working
+                self.t3Focused = snap.focused
+                self.t3Asking = snap.asking
+                self.t3Working = snap.working
+                self.t3WorkingSince = snap.workingSince
+                // The front app may have changed while we were off the main thread.
+                let liveCmd = self.frontBundleID == AgentKind.terminalBundleID ? cmd : nil
+                let liveGrok = liveCmd == nil ? nil : grok
+                let cmdChanged = liveCmd != self.terminalCommand || liveGrok != self.grokState
+                    || grokModel != self.grokModel
+                self.terminalCommand = liveCmd
+                self.grokState = liveGrok
+                self.grokModel = grokModel
+                for (agent, plan) in snap.usage {
+                    self.touchBarController.noteUsage(plan, for: agent)
+                }
+                if focusChanged || workChanged || cmdChanged || self.shown == nil { self.reevaluate() }
+            }
         }
+    }
+
+    /// Permission wins, then an agent that is waiting on you, then whichever
+    /// agent window is in front. A Claude session running in the background
+    /// stays off the bar.
+    private func reevaluate() {
+        let next = choosePresentation()
+        writeStateLine(next)
+        if next == shown { return }
+        shown = next
+        if let next {
+            ActivityLog.write("show \(next.agent.displayName) \(next.status) host=\(next.host ?? "-")")
+            watchingItem?.title = "Showing \(next.agent.displayName)"
+            touchBarController.present(agent: next.agent, status: next.status, host: next.host, tool: next.tool,
+                                       workStart: next.workStart, lastDuration: next.lastDuration,
+                                       detail: next.detail)
+        } else {
+            ActivityLog.write("hide icon")
+            watchingItem?.title = "Waiting for a focused agent"
+            touchBarController.hideTrayIcon()
+        }
+    }
+
+    private func choosePresentation() -> Presentation? {
+        if let session = sessions.values.filter({ $0.status == .permission }).max(by: { $0.updated < $1.updated }) {
+            return Presentation(agent: .claude, status: .permission, host: session.host, tool: session.tool,
+                                workStart: session.workStart)
+        }
+        if let asking = t3Asking {
+            return Presentation(agent: asking, status: .attention, host: AgentKind.t3BundleID, tool: nil)
+        }
+        guard let front = frontBundleID else { return nil }
+
+        // Terminal's selected tab runs Grok's `agent`: show Grok (it shares
+        // Cursor's cube), even if a Claude session lives in another tab of the
+        // same app. Its turns come from Grok's log, matched by pid.
+        if front == AgentKind.terminalBundleID, terminalCommand == "agent" {
+            let g = grokState ?? GrokLog.State()
+            let status: TouchBarController.Status = g.working ? .thinking : (g.lastDuration != nil ? .done : .ready)
+            return Presentation(agent: .grok, status: status, host: front, tool: nil,
+                                workStart: g.workStart, lastDuration: g.lastDuration, detail: grokModel)
+        }
+        if let session = newestSession(hostedBy: front) {
+            return Presentation(agent: .claude, status: session.status, host: session.host, tool: session.tool,
+                                workStart: session.workStart, lastDuration: session.lastDuration)
+        }
+        if front == AgentKind.t3BundleID {
+            // T3's turn table is the record of a live turn; the stream-json
+            // Claude it launches can report Stop mid-turn.
+            let working = t3Working == t3Focused
+            if t3Focused == .claude,
+               let session = sessions.values
+                .filter({ $0.host == nil || $0.host == front })
+                .max(by: { $0.updated < $1.updated }) {
+                let status: TouchBarController.Status = working ? .thinking : session.status
+                return Presentation(agent: .claude, status: status, host: session.host ?? front, tool: session.tool,
+                                    workStart: working ? t3WorkingSince : session.workStart,
+                                    lastDuration: session.lastDuration)
+            }
+            return Presentation(agent: t3Focused, status: working ? .thinking : .ready, host: front, tool: nil,
+                                workStart: working ? t3WorkingSince : nil)
+        }
+        // The Cursor window shows Cursor's cube. A Claude session hosted in
+        // that window is handled by hostedBy above and keeps the Claude glyph.
+        if front == AgentKind.cursorBundleID {
+            return Presentation(agent: .cursor, status: .ready, host: front, tool: nil)
+        }
+        return nil
+    }
+
+    /// One line describing what the bar should show, rewritten on every
+    /// reevaluate, to compare against `screencapture -b`.
+    private func writeStateLine(_ p: Presentation?) {
+        let line = [
+            ISO8601DateFormatter().string(from: Date()),
+            "front=\(frontBundleID ?? "-")",
+            "tab=\(terminalCommand ?? "-")",
+            "t3=\(t3Focused.displayName)\(t3Working != nil ? "+running" : "")",
+            p.map { "show=\($0.agent.displayName) \($0.status)" } ?? "show=none",
+        ].joined(separator: " ") + "\n"
+        try? line.write(to: Config.directory.appendingPathComponent("state.txt"), atomically: true, encoding: .utf8)
+    }
+
+    /// Newest Claude session whose hook named this app. `nil` matches a
+    /// session that never reported a host (T3's launcher often doesn't).
+    private func newestSession(hostedBy bundle: String?) -> LiveSession? {
+        sessions.values
+            .filter { bundle == nil ? $0.host == nil : $0.host == bundle }
+            .max(by: { $0.updated < $1.updated })
     }
 
     private func setUpMenuBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.title = "✳"
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Claude Touchbar is watching for Claude Code sessions", action: nil, keyEquivalent: ""))
+        let watching = NSMenuItem(title: "Waiting for a focused agent", action: nil, keyEquivalent: "")
+        menu.addItem(watching)
+        watchingItem = watching
         menu.addItem(.separator())
         let logItem = NSMenuItem(title: "Show Activity Log", action: #selector(showActivityLog), keyEquivalent: "l")
         logItem.target = self

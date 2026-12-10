@@ -43,6 +43,30 @@ struct PlanUsage: Codable, Equatable {
         if fiveHour == nil && sevenDay == nil { return nil }
     }
 
+    /// T3's cache uses `usedPercent` and an ISO `resetsAt`, and only includes
+    /// windows the provider actually sent. `seven_day_fable` is a model slice,
+    /// not the weekly plan window, so it is ignored here.
+    init?(t3Windows windows: [[String: Any]]) {
+        func window(_ id: String) -> Window? {
+            guard let entry = windows.first(where: { $0["id"] as? String == id }),
+                  let percent = (entry["usedPercent"] as? NSNumber)?.doubleValue else { return nil }
+            let reset = (entry["resetsAt"] as? String).flatMap(Self.parseISO)
+            return Window(percent: percent, resetsAt: reset)
+        }
+        fiveHour = window("five_hour")
+        sevenDay = window("seven_day")
+        if fiveHour == nil && sevenDay == nil { return nil }
+    }
+
+    private static func parseISO(_ text: String) -> Date? {
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFraction.date(from: text) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: text)
+    }
+
     /// Claude Code leaves out a window once it has reset, so keep the last one
     /// we saw (it reads as 0% after its reset time).
     func merged(into old: PlanUsage?) -> PlanUsage {

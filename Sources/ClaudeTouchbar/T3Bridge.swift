@@ -1,0 +1,131 @@
+import Foundation
+
+/// Reads what T3 Code already knows: which agent thread was used last, which
+/// one is waiting on the user, and the plan-usage snapshot T3 stores after
+/// calling the provider's usage endpoint. The Touch Bar never talks to the
+/// network itself.
+enum T3Bridge {
+    struct Snapshot {
+        var focused: AgentKind = .claude
+        var asking: AgentKind?
+        /// Provider of the focused user thread when its latest turn status is
+        /// `running`. That column is T3's own record of a live turn; the
+        /// stream-json Claude process does not keep our hooks in "thinking".
+        var working: AgentKind?
+        /// `started_at` of that running turn, so the timer counts from T3's start.
+        var workingSince: Date?
+        var usage: [AgentKind: PlanUsage] = [:]
+    }
+
+    private static var home: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    static func snapshot() -> Snapshot {
+        var snap = Snapshot()
+        snap.focused = focusedProvider()
+        snap.asking = askingProvider()
+        if let started = focusedRunningTurnStart() {
+            snap.working = snap.focused
+            snap.workingSince = started
+        }
+        var usage: [AgentKind: PlanUsage] = [:]
+        for agent in [AgentKind.claude, .grok, .codex, .cursor, .opencode] {
+            if let plan = readUsage(for: agent) { usage[agent] = plan }
+        }
+        snap.usage = usage
+        return snap
+    }
+
+    /// The provider of the newest user thread. Subagent threads are skipped
+    /// so a background helper doesn't steal the icon from the thread in front.
+    private static func focusedProvider() -> AgentKind {
+        let sql = """
+        SELECT provider_instance_id
+        FROM orchestration_v2_projection_threads
+        WHERE archived_at IS NULL AND deleted_at IS NULL
+          AND provider_instance_id IS NOT NULL
+          AND thread_id NOT LIKE 'thread:subagent:%'
+        ORDER BY updated_at DESC
+        LIMIT 1;
+        """
+        guard let id = query(sql) else { return .claude }
+        return AgentKind.fromProvider(id)
+    }
+
+    /// A T3 thread waiting on the user (an unanswered user_input request).
+    private static func askingProvider() -> AgentKind? {
+        let sql = """
+        SELECT t.provider_instance_id
+        FROM orchestration_v2_projection_runtime_requests r
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+        WHERE r.kind = 'user_input'
+          AND r.status NOT IN ('resolved', 'completed', 'cancelled', 'canceled', 'failed')
+          AND t.provider_instance_id IS NOT NULL
+        ORDER BY r.created_at DESC
+        LIMIT 1;
+        """
+        guard let id = query(sql) else { return nil }
+        return AgentKind.fromProvider(id)
+    }
+
+    /// True when the focused user thread has a provider turn with status
+    /// `running`. Other statuses seen in this database: completed, failed,
+    /// interrupted.
+    private static func focusedRunningTurnStart() -> Date? {
+        let sql = """
+        SELECT u.started_at
+        FROM orchestration_v2_projection_provider_turns u
+        WHERE u.thread_id = (
+            SELECT thread_id
+            FROM orchestration_v2_projection_threads
+            WHERE archived_at IS NULL AND deleted_at IS NULL
+              AND provider_instance_id IS NOT NULL
+              AND thread_id NOT LIKE 'thread:subagent:%'
+            ORDER BY updated_at DESC
+            LIMIT 1
+        )
+          AND u.status = 'running'
+        ORDER BY u.started_at DESC
+        LIMIT 1;
+        """
+        guard let raw = query(sql) else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: raw) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        // A running turn whose time we can't read still counts as running.
+        return iso.date(from: raw) ?? Date()
+    }
+
+    private static func readUsage(for agent: AgentKind) -> PlanUsage? {
+        guard let name = agent.cacheFileName else { return nil }
+        let url = home.appendingPathComponent(".t3/caches/\(name)")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let limits = root["usageLimits"] as? [String: Any],
+              let windows = limits["windows"] as? [[String: Any]] else { return nil }
+        return PlanUsage(t3Windows: windows)
+    }
+
+    private static func query(_ sql: String) -> String? {
+        let db = home.appendingPathComponent(".t3/userdata/statev2.sqlite").path
+        guard FileManager.default.fileExists(atPath: db) else { return nil }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        task.arguments = ["-readonly", db, sql]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        do {
+            try task.run()
+        } catch {
+            return nil
+        }
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else { return nil }
+        let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (text?.isEmpty == false) ? text : nil
+    }
+}

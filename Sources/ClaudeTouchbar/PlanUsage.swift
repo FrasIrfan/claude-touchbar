@@ -108,26 +108,31 @@ enum UsageColors {
     static let high = NSColor(srgbRed: 0.93, green: 0.30, blue: 0.26, alpha: 1)
     static let track = NSColor(white: 1, alpha: 0.18)
 
-    /// Coral, turning red from 80%.
-    static func fill(_ percent: Double) -> NSColor { percent >= 80 ? high : coral }
+    /// The agent's color, turning red from 80%.
+    static func fill(_ percent: Double, accent: NSColor = coral) -> NSColor { percent >= 80 ? high : accent }
 }
 
 /// The usage button's icon: two rings, like a tiny activity gauge.
 /// Outer ring = 5-hour window, inner ring = week.
 enum UsageRing {
-    static func image(_ usage: PlanUsage?) -> NSImage {
+    static func image(_ usage: PlanUsage?, accent: NSColor = UsageColors.coral) -> NSImage {
         let size = NSSize(width: 24, height: 24)
         let image = NSImage(size: size, flipped: false) { rect in
             let center = NSPoint(x: rect.midX, y: rect.midY)
-            ring(center: center, radius: 10, width: 3.2, percent: usage?.fiveHour?.currentPercent)
-            ring(center: center, radius: 5, width: 3.2, percent: usage?.sevenDay?.currentPercent)
+            // One window only (Grok, or T3's weekly): draw it as the outer ring.
+            if usage?.fiveHour == nil, let week = usage?.sevenDay {
+                ring(center: center, radius: 9, width: 4, percent: week.currentPercent, accent: accent)
+            } else {
+                ring(center: center, radius: 10, width: 3.2, percent: usage?.fiveHour?.currentPercent, accent: accent)
+                ring(center: center, radius: 5, width: 3.2, percent: usage?.sevenDay?.currentPercent, accent: accent)
+            }
             return true
         }
         image.isTemplate = false
         return image
     }
 
-    private static func ring(center: NSPoint, radius: CGFloat, width: CGFloat, percent: Double?) {
+    private static func ring(center: NSPoint, radius: CGFloat, width: CGFloat, percent: Double?, accent: NSColor) {
         let track = NSBezierPath()
         track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
         track.lineWidth = width
@@ -140,7 +145,7 @@ enum UsageRing {
         arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
         arc.lineWidth = width
         arc.lineCapStyle = .round
-        UsageColors.fill(p).setStroke()
+        UsageColors.fill(p, accent: accent).setStroke()
         arc.stroke()
     }
 }
@@ -149,6 +154,7 @@ enum UsageRing {
 final class UsageMeterView: NSView {
     var title = "" { didSet { changed() } }
     var usageWindow: PlanUsage.Window? { didSet { changed() } }
+    var accent: NSColor = UsageColors.coral { didSet { changed() } }
 
     private let barWidth: CGFloat = 110
     private let gap: CGFloat = 10
@@ -198,7 +204,7 @@ final class UsageMeterView: NSView {
         if let p = usageWindow?.currentPercent, p > 0 {
             var fill = bar
             fill.size.width = max(8, barWidth * CGFloat(p) / 100)
-            UsageColors.fill(p).setFill()
+            UsageColors.fill(p, accent: accent).setFill()
             NSBezierPath(roundedRect: fill, xRadius: 4, yRadius: 4).fill()
         }
         x += barWidth + gap

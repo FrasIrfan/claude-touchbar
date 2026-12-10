@@ -40,8 +40,11 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     private var expandedGlyph: ClaudeGlyphView?
     private var statusLabel: NSTextField?
     private var modelButton: NSButton?
-    /// Model line shown, not tappable, for agents other than Claude.
-    private var agentDetail: String?
+    /// Model and effort for an agent other than Claude (nil: Claude, or none known).
+    private var agentModels: AgentModels?
+    /// What you picked on the bar, kept until the agent's own value moves away
+    /// from what it was then. Grok may not save `/effort` anywhere we can read.
+    private var chosen: [AgentKind: (model: String?, effort: String?, base: AgentModels)] = [:]
     private var effortButton: NSButton?
     private var usageButton: NSButton?
     private var fiveHourMeter: UsageMeterView?
@@ -49,6 +52,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     /// True when we opened the bar ourselves for a permission prompt, so we
     /// know to close it again once it's answered.
     private var autoOpened = false
+    /// You opened the bar and haven't closed it: keep it open across agent
+    /// and window switches, and open it again when the icon comes back.
+    private var keepOpen = false
 
     /// Who the bar is showing. Claude keeps the pixel critter; other agents
     /// get their own mark, and the usage ring follows this agent.
@@ -63,12 +69,13 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     private var picker: Picker = .none
     private var pickerOptions: [String] = []
 
-    /// Latest plan usage from Claude Code's status line (nil on API billing).
+    /// Plan usage of the agent shown (nil when that agent has no numbers).
     private var usage: PlanUsage? = PlanUsage.load()
 
     init(sessionInfo: SessionInfo) {
         self.sessionInfo = sessionInfo
         super.init()
+        plans[.claude] = usage
         SystemModalTouchBar.showCloseBox()
         sessionInfo.onUpdate = { [weak self] in self?.refreshLabels() }
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -120,18 +127,25 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     /// `.attention` only blinks the icon (T3 is waiting, but the answer is a
     /// click in that app, not a key we should type).
     func present(agent: AgentKind, status: Status, host: String?, tool: String?,
-                 workStart: Date? = nil, lastDuration: TimeInterval? = nil, detail: String? = nil) {
-        let detailChanged = detail != agentDetail
-        agentDetail = detail
+                 workStart: Date? = nil, lastDuration: TimeInterval? = nil, models: AgentModels? = nil) {
         let agentChanged = self.agent != agent
         self.agent = agent
+        let newModels = applyChoice(models, for: agent)
+        let modelsChanged = newModels != agentModels
+        let hadModels = agentModels != nil
+        agentModels = newModels
         hostApp = host
         if let tool { permissionTool = tool }
         showTrayIcon()
         trayGlyph?.agent = agent
         expandedGlyph?.agent = agent
-        if let plan = plans[agent], plan != usage {
-            updateUsage(plan, replace: true)
+        // Each agent has its own numbers: never show Claude's ring for Grok.
+        if plans[agent] != usage {
+            let hadRing = usage != nil
+            usage = plans[agent]
+            if hadRing != (usage != nil) && !agentChanged && isExpandedVisible && picker == .none && self.status != .permission {
+                expand()
+            }
         }
         let statusChanged = status != self.status
         if statusChanged { setStatus(status) }
@@ -144,20 +158,50 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         trayGlyph?.state = self.status.glyphState
         expandedGlyph?.agent = agent
         expandedGlyph?.state = self.status.glyphState
-        if (agentChanged || (detailChanged && agent != .claude)) && isExpandedVisible && self.status != .permission {
+        if agentChanged && isExpandedVisible && self.status != .permission {
+            // The usage view stays on usage (now this agent's); a model or
+            // effort list belongs to the agent it was opened for.
+            if picker != .usage { picker = .none }
             expand()
-        } else if (agentChanged && !statusChanged) || timerChanged {
+        } else if keepOpen && !isExpandedVisible && self.status != .permission {
+            if picker != .usage { picker = .none }
+            expand()
+        } else if modelsChanged && agent != .claude && hadModels != (newModels != nil)
+                    && isExpandedVisible && picker == .none && self.status != .permission {
+            expand()
+        } else if (agentChanged && !statusChanged) || timerChanged || modelsChanged {
             refreshLabels()
         }
     }
 
-    /// Latest plan numbers for an agent, usually from T3's cache.
+    /// Latest plan numbers for an agent: Claude's status line, T3's cache,
+    /// or `agent usage` for Grok.
     func noteUsage(_ plan: PlanUsage, for agent: AgentKind) {
+        // Claude Code leaves out a window once it has reset: keep the last one.
+        let plan = agent == .claude ? plan.merged(into: plans[.claude]) : plan
         guard plans[agent] != plan else { return }
         plans[agent] = plan
+        if agent == .claude { plan.save() }
         guard agent == self.agent else { return }
-        updateUsage(plan, replace: true)
+        updateUsage(plan)
     }
+
+    /// Keeps a model or effort picked on the bar until the agent reports a
+    /// change of its own.
+    private func applyChoice(_ models: AgentModels?, for agent: AgentKind) -> AgentModels? {
+        guard var m = models else { return nil }
+        guard let pick = chosen[agent] else { return m }
+        if m.model != pick.base.model || m.effort != pick.base.effort {
+            chosen[agent] = nil
+            return m
+        }
+        if let model = pick.model { m.model = model }
+        if let effort = pick.effort { m.effort = effort }
+        return m
+    }
+
+    private var modelTitle: String { agent == .claude ? sessionInfo.modelName : (agentModels?.modelName ?? "Model") }
+    private var effortTitle: String { agent == .claude ? sessionInfo.effortName : (agentModels?.effortName ?? "Effort") }
 
     /// Whether our expanded bar is really on screen. Closing it with the
     /// system ✕ doesn't tell us, so ask the bar rather than trust expandedBar.
@@ -167,6 +211,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         // Closed behind our back (the system ✕): forget it, and put the
         // icon back, since macOS takes it out of the Control Strip then.
         ActivityLog.write("bar was closed with ✕")
+        keepOpen = false
         clearExpanded()
         picker = .none
         reassertTrayIcon()
@@ -210,7 +255,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             permissionTool = nil
             // Answered (here or in the terminal): close if we opened it,
             // otherwise swap back to the normal expanded layout.
-            if autoOpened { collapse() } else if isExpandedVisible { expand() }
+            if autoOpened && !keepOpen { collapse() } else if isExpandedVisible || keepOpen { expand() }
             autoOpened = false
         }
 
@@ -246,23 +291,21 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     private func refreshLabels() {
         statusLabel?.stringValue = statusText
         statusLabel?.textColor = agent.color
-        modelButton?.title = sessionInfo.modelName
-        effortButton?.title = sessionInfo.effortName
+        modelButton?.title = modelTitle
+        effortButton?.title = effortTitle
         // Greyed out while Claude is working; tappable once it's idle.
         modelButton?.isEnabled = !isBusy
         effortButton?.isEnabled = !isBusy
         // Usage: the ring, and the meters' "resets in …" countdown.
-        usageButton?.image = UsageRing.image(usage)
+        usageButton?.image = UsageRing.image(usage, accent: agent.color)
         fiveHourMeter?.usageWindow = usage?.fiveHour
         weekMeter?.usageWindow = usage?.sevenDay
     }
 
-    /// New numbers from the status line. Called on the main thread.
-    func updateUsage(_ new: PlanUsage, replace: Bool = false) {
-        let merged = replace ? new : new.merged(into: usage)
+    /// New numbers for the agent shown. Called on the main thread.
+    private func updateUsage(_ new: PlanUsage) {
         let firstTime = usage == nil
-        usage = merged
-        merged.save()
+        usage = new
         // The ring only appears once there are numbers: add it if the bar is open.
         if firstTime && isExpandedVisible && picker == .none && status != .permission { expand() }
         refreshLabels()
@@ -287,35 +330,56 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     @objc private func tapTray() {
         ActivityLog.write("tap tray status=\(status) barShowing=\(isExpandedVisible)")
         autoOpened = false
+        keepOpen = true
         picker = .none
         expand()
     }
 
+    private var expandedFullWidth = false
+
     private func expand() {
-        if let bar = expandedBar { SystemModalTouchBar.dismiss(bar) }
+        let ids = expandedItemIdentifiers()
+        let fullWidth = picker != .none
+        // Same width as the bar on screen: swap its items in place. Presenting
+        // a new bar makes macOS slide the old one out and the new one in,
+        // with your normal Touch Bar showing between (the flash on switches).
+        if let bar = expandedBar, bar.isVisible, fullWidth == expandedFullWidth {
+            clearItems()
+            bar.defaultItemIdentifiers = []
+            bar.defaultItemIdentifiers = ids
+            return
+        }
+        let old = expandedBar
         clearExpanded()
         let bar = NSTouchBar()
         bar.delegate = self
+        bar.defaultItemIdentifiers = ids
+        expandedBar = bar
+        expandedFullWidth = fullWidth
+        SystemModalTouchBar.present(bar, trayIdentifier: NSTouchBarItem.Identifier.tray.rawValue,
+                                    fullWidth: fullWidth)
+        if let old { SystemModalTouchBar.dismiss(old) }
+    }
+
+    private func expandedItemIdentifiers() -> [NSTouchBarItem.Identifier] {
         if status == .permission {
-            bar.defaultItemIdentifiers = [.escKey, .glyph, .status, .flexibleSpace,
-                                          .allowOnce, .alwaysAllow, .reject]
-        } else if picker == .usage {
-            bar.defaultItemIdentifiers = [.back, .usageTitle, .fixedSpaceLarge, .fiveHourMeter, .fixedSpaceLarge, .weekMeter]
-        } else if picker != .none {
-            bar.defaultItemIdentifiers = [.back, .pickerTitle, .scrubber]
-        } else if agent != .claude {
-            // Model and effort type into Claude. Other agents only get status
-            // and, when T3 has numbers for them, the usage ring.
-            bar.defaultItemIdentifiers = [.escKey, .glyph, .status]
-                + (agentDetail == nil ? [] : [.modelButton])
-                + (usage == nil ? [] : [.usageButton])
-        } else {
-            bar.defaultItemIdentifiers = [.escKey, .glyph, .status, .modelButton, .effortButton]
+            return [.escKey, .glyph, .status, .flexibleSpace, .allowOnce, .alwaysAllow, .reject]
+        }
+        if picker == .usage {
+            // Only the windows this agent reports (Grok has a weekly one only).
+            var ids: [NSTouchBarItem.Identifier] = [.back, .usageTitle]
+            if usage?.fiveHour != nil || usage == nil { ids += [.fixedSpaceLarge, .fiveHourMeter] }
+            if usage?.sevenDay != nil || usage == nil { ids += [.fixedSpaceLarge, .weekMeter] }
+            return ids
+        }
+        if picker != .none { return [.back, .pickerTitle, .scrubber] }
+        if agent != .claude {
+            return [.escKey, .glyph, .status]
+                + (agentModels == nil ? [] : [.modelButton, .effortButton])
                 + (usage == nil ? [] : [.usageButton])
         }
-        expandedBar = bar
-        SystemModalTouchBar.present(bar, trayIdentifier: NSTouchBarItem.Identifier.tray.rawValue,
-                                    fullWidth: picker != .none)
+        return [.escKey, .glyph, .status, .modelButton, .effortButton]
+            + (usage == nil ? [] : [.usageButton])
     }
 
     private func collapse() {
@@ -335,6 +399,11 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     private func clearExpanded() {
         expandedBar = nil
+        clearItems()
+    }
+
+    /// Forget the item views; the bar asks its delegate for fresh ones.
+    private func clearItems() {
         expandedGlyph = nil
         statusLabel = nil
         modelButton = nil
@@ -363,25 +432,19 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             statusLabel = item.view as? NSTextField
             return item
         case .modelButton:
-            if agent != .claude {
-                // Shown only: the model is set in that agent, not typed from here.
-                let item = button(identifier, agentDetail ?? "", #selector(openModelPicker))
-                (item.view as? NSButton)?.isEnabled = false
-                return item
-            }
-            let item = button(identifier, sessionInfo.modelName, #selector(openModelPicker))
+            let item = button(identifier, modelTitle, #selector(openModelPicker))
             modelButton = item.view as? NSButton
             modelButton?.isEnabled = !isBusy
             return item
         case .effortButton:
-            let item = button(identifier, sessionInfo.effortName, #selector(openEffortPicker))
+            let item = button(identifier, effortTitle, #selector(openEffortPicker))
             effortButton = item.view as? NSButton
             effortButton?.isEnabled = !isBusy
             return item
         case .usageButton:
             // A small ring instead of a text pill: plan usage at a glance.
             let item = NSCustomTouchBarItem(identifier: identifier)
-            let button = NSButton(image: UsageRing.image(usage), target: self, action: #selector(openUsage))
+            let button = NSButton(image: UsageRing.image(usage, accent: agent.color), target: self, action: #selector(openUsage))
             button.imagePosition = .imageOnly
             button.translatesAutoresizingMaskIntoConstraints = false
             button.widthAnchor.constraint(equalToConstant: 44).isActive = true
@@ -389,10 +452,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             usageButton = button
             return item
         case .usageTitle:
-            return label(identifier, "Usage", weight: .medium, color: UsageColors.coral)
+            let title = agent == .claude ? "Usage" : "\(agent.displayName) usage"
+            return label(identifier, title, weight: .medium, color: agent.color)
         case .fiveHourMeter, .weekMeter:
             let item = NSCustomTouchBarItem(identifier: identifier)
             let meter = UsageMeterView()
+            meter.accent = agent.color
             if identifier == .fiveHourMeter {
                 meter.title = "5-hour"
                 meter.usageWindow = usage?.fiveHour
@@ -415,8 +480,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         case .back:
             return button(identifier, "‹ Back", #selector(closePicker))
         case .pickerTitle:
-            return label(identifier, picker == .model ? "Model" : "Effort", weight: .medium,
-                         color: NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1))
+            return label(identifier, picker == .model ? "Model" : "Effort", weight: .medium, color: agent.color)
         case .scrubber:
             let item = NSCustomTouchBarItem(identifier: identifier)
             let scrubber = NSScrubber()
@@ -462,9 +526,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     private func openPicker(_ kind: Picker) {
         ActivityLog.write("open picker \(kind) status=\(status)")
-        guard !isBusy else { return }   // only while Claude is idle
+        guard !isBusy else { return }   // only while the agent is idle
+        if agent != .claude {
+            guard let m = agentModels else { return }
+            pickerOptions = kind == .model ? m.models.map(\.id) : m.efforts
+        } else {
+            pickerOptions = kind == .model ? config.models : config.efforts
+        }
         picker = kind
-        pickerOptions = kind == .model ? config.models : config.efforts
         expand()
     }
 
@@ -472,6 +541,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     @objc private func openUsage() {
         ActivityLog.write("open usage status=\(status)")
         guard status != .permission else { return }
+        keepOpen = true
         picker = .usage
         expand()
     }
@@ -493,15 +563,23 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     private var currentPickerIndex: Int? {
         switch picker {
-        case .model: return sessionInfo.model.flatMap { pickerOptions.firstIndex(of: $0) }
-        case .effort: return sessionInfo.effort.flatMap { pickerOptions.firstIndex(of: $0) }
+        case .model:
+            let now = agent == .claude ? sessionInfo.model : agentModels?.model
+            return now.flatMap { pickerOptions.firstIndex(of: $0) }
+        case .effort:
+            let now = agent == .claude ? sessionInfo.effort : agentModels?.effort
+            return now.flatMap { pickerOptions.firstIndex(of: $0) }
         case .none, .usage: return nil
         }
     }
 
     private func optionTitle(_ index: Int) -> String {
         let option = pickerOptions[index]
-        return picker == .model ? SessionInfo.displayName(option) : option
+        guard picker == .model else { return option }
+        if agent != .claude {
+            return agentModels?.models.first(where: { $0.id == option })?.name ?? option
+        }
+        return SessionInfo.displayName(option)
     }
 
     func numberOfItems(for scrubber: NSScrubber) -> Int { pickerOptions.count }
@@ -509,7 +587,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     func scrubber(_ scrubber: NSScrubber, viewForItemAt index: Int) -> NSScrubberItemView {
         let view = scrubber.makeItem(withIdentifier: .option, owner: nil) as? OptionItemView
             ?? OptionItemView(frame: .zero)
-        view.configure(title: optionTitle(index), isCurrent: index == currentPickerIndex)
+        view.configure(title: optionTitle(index), isCurrent: index == currentPickerIndex, agent: agent)
         return view
     }
 
@@ -526,10 +604,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         let command: String
         if picker == .model {
             command = "/model \(option)"
-            sessionInfo.model = option          // show it right away
         } else {
             command = "/effort \(option)"
-            sessionInfo.effort = option
+        }
+        // Show it right away. Claude's transcript and Grok's config catch up later.
+        if agent == .claude {
+            if picker == .model { sessionInfo.model = option } else { sessionInfo.effort = option }
+        } else if var m = agentModels {
+            var pick = chosen[agent] ?? (model: nil, effort: nil, base: m)
+            if picker == .model { pick.model = option; m.model = option } else { pick.effort = option; m.effort = option }
+            chosen[agent] = pick
+            agentModels = m
         }
         sendToTerminal([command])
         picker = .none
@@ -633,21 +718,23 @@ final class OptionItemView: NSScrubberItemView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func configure(title: String, isCurrent: Bool) {
+    func configure(title: String, isCurrent: Bool, agent: AgentKind = .claude) {
         label.stringValue = title
-        label.textColor = .white
+        label.textColor = isCurrent ? agent.textOnColor : .white
         label.font = .systemFont(ofSize: 15, weight: isCurrent ? .semibold : .regular)
         layer?.backgroundColor = (isCurrent
-            ? NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
+            ? agent.color
             : NSColor(white: 0.24, alpha: 1)).cgColor
     }
 }
 
 /// Small activity log at ~/.claude-touchbar/activity.log for troubleshooting taps.
 enum ActivityLog {
+    static let stamp = ISO8601DateFormatter()
+
     static func write(_ line: String) {
         let url = Config.directory.appendingPathComponent("activity.log")
-        let stamp = ISO8601DateFormatter().string(from: Date())
+        let stamp = Self.stamp.string(from: Date())
         let text = "\(stamp) \(line)\n"
         if let handle = try? FileHandle(forWritingTo: url) {
             handle.seekToEndOfFile()

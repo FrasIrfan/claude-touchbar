@@ -1,100 +1,175 @@
 import AppKit
+import QuartzCore
 
-/// The little Claude starburst. Breathes and turns while Claude is thinking,
-/// blinks when it needs permission, and sits still when it's done.
+/// The agent's mark. Still when idle, turning and breathing while working,
+/// blinking when it needs you.
+///
+/// Drawn once into Core Animation layers; the motion is layer animations,
+/// so the render server runs it at the Touch Bar's full frame rate and the
+/// app does no per-frame work. (It used to redraw on a 12 fps timer.)
 final class ClaudeGlyphView: NSView {
     enum State { case thinking, permission, done }
 
-    var state: State = .done { didSet { needsDisplay = true } }
-    var agent: AgentKind = .claude { didSet { needsDisplay = true } }
+    var state: State = .done { didSet { if state != oldValue { configure() } } }
+    var agent: AgentKind = .claude { didSet { if agent != oldValue { configure() } } }
 
-    private var phase: CGFloat = 0
-    private var timer: Timer?
+    /// Rotates (working). Holds `mark`, which breathes.
+    private let turner = CALayer()
+    private let mark = CAShapeLayer()
+    /// Letter for agents without a mark of their own, and their spinner.
+    private let letter = CATextLayer()
+    private let spinner = CAShapeLayer()
+    private var configuredSize: NSSize = .zero
+
+    // Motion, matching the old timer's speeds: one turn in about 44 s for
+    // the mark, breathing 90% ± 10% every 6.5 s, blinking 0.35–1 every 1.3 s.
+    private static let turnPeriod: CFTimeInterval = 43.6
+    private static let breathePeriod: CFTimeInterval = 6.5
+    private static let blinkPeriod: CFTimeInterval = 1.3
+    private static let spinnerPeriod: CFTimeInterval = 1.6
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 12.0, repeats: true) { [weak self] _ in
-            guard let self, self.state != .done else { return }
-            self.phase += 0.08
-            self.needsDisplay = true
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        let root = layer!
+        for l in [turner, mark, letter, spinner] as [CALayer] {
+            l.contentsScale = 2      // the Touch Bar is a 2x display
         }
+        root.addSublayer(turner)
+        turner.addSublayer(mark)
+        root.addSublayer(letter)
+        root.addSublayer(spinner)
+        letter.alignmentMode = .center
+        configure()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    deinit { timer?.invalidate() }
 
     // Let taps fall through to the button this view sits in.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override var intrinsicContentSize: NSSize { NSSize(width: 30, height: 30) }
 
-    override func draw(_ dirtyRect: NSRect) {
-        var alpha: CGFloat = 1
-        if state == .permission { alpha = 0.35 + 0.65 * abs(sin(phase * 2.5)) }
+    override func layout() {
+        super.layout()
+        if bounds.size != configuredSize { configure() }
+    }
 
-        // README: still when idle, spinning while working, blinking when it
-        // needs you. Claude's working mark is the starburst. Cursor's idle
-        // mark is the 2D cube from cursor.com/brand.
-        if agent == .cursor || agent == .grok {
-            drawCursorCube(alpha)
-            return
-        }
-        if agent != .claude {
-            drawMonogram(alpha)
-            if state == .thinking { drawSpinner() }
-            return
-        }
-        if state == .done { drawIdleLogo(); return }
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let breathe: CGFloat = state == .thinking ? 0.9 + 0.1 * sin(phase) : 1
-        let rayLength = min(bounds.width, bounds.height) * 0.42 * breathe
-        let rotation: CGFloat = state == .thinking ? phase * 0.15 : 0
+    private func configure() {
+        guard let root = layer else { return }
+        configuredSize = bounds.size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
 
+        let b = bounds
+        let center = CGPoint(x: b.midX, y: b.midY)
+        for l in [turner, mark, letter, spinner] as [CALayer] {
+            l.removeAllAnimations()
+            l.bounds = b
+            l.position = center
+        }
+        root.removeAllAnimations()
+        root.opacity = 1
+        letter.isHidden = true
+        spinner.isHidden = true
+        mark.isHidden = false
+
+        let color = agent.color
+        let working = state == .thinking
+        switch agent {
+        case .cursor, .grok:
+            mark.path = Self.cgPath(Self.cursorMarkPath(in: b))
+            mark.fillColor = Self.cursorCubeFill.cgColor
+            mark.strokeColor = nil
+        case .claude:
+            if state == .done {
+                mark.path = Self.cgPath(Self.critterPath(in: b))
+                mark.fillColor = color.cgColor
+                mark.strokeColor = nil
+            } else {
+                mark.path = Self.cgPath(Self.starburstPath(in: b))
+                mark.fillColor = nil
+                mark.strokeColor = color.cgColor
+                mark.lineWidth = 2
+                mark.lineCap = .round
+            }
+        default:
+            let d = min(b.width, b.height) * 0.72
+            mark.path = CGPath(ellipseIn: CGRect(x: b.midX - d / 2, y: b.midY - d / 2, width: d, height: d), transform: nil)
+            mark.fillColor = color.withAlphaComponent(0.18).cgColor
+            mark.strokeColor = color.cgColor
+            mark.lineWidth = 1.6
+            let font = NSFont.systemFont(ofSize: d * 0.46, weight: .bold)
+            letter.isHidden = false
+            letter.string = NSAttributedString(string: agent.monogram ?? "?",
+                                               attributes: [.font: font, .foregroundColor: color])
+            let h = ceil(font.ascender - font.descender)
+            letter.bounds = CGRect(x: 0, y: 0, width: b.width, height: h)
+            if working {
+                spinner.isHidden = false
+                let r = min(b.width, b.height) / 2 - 1.2
+                let arc = NSBezierPath()
+                arc.appendArc(withCenter: center, radius: r, startAngle: 0, endAngle: 85, clockwise: false)
+                spinner.path = Self.cgPath(arc)
+                spinner.fillColor = nil
+                spinner.strokeColor = color.cgColor
+                spinner.lineWidth = 2
+                spinner.lineCap = .round
+                spinner.add(Self.turn(period: Self.spinnerPeriod), forKey: "turn")
+            }
+        }
+
+        // Spin and breathe while working. Other agents' letters keep still
+        // and the ring around them turns instead.
+        if working && agent.monogram == nil || working && (agent == .cursor || agent == .grok) {
+            turner.add(Self.turn(period: Self.turnPeriod), forKey: "turn")
+            let breathe = CABasicAnimation(keyPath: "transform.scale")
+            breathe.fromValue = 0.8
+            breathe.toValue = 1.0
+            breathe.duration = Self.breathePeriod / 2
+            breathe.autoreverses = true
+            breathe.repeatCount = .infinity
+            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            mark.add(breathe, forKey: "breathe")
+        }
+        if state == .permission {
+            let blink = CABasicAnimation(keyPath: "opacity")
+            blink.fromValue = 1.0
+            blink.toValue = 0.35
+            blink.duration = Self.blinkPeriod / 2
+            blink.autoreverses = true
+            blink.repeatCount = .infinity
+            blink.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            root.add(blink, forKey: "blink")
+        }
+    }
+
+    /// Counter-clockwise, like the old `phase * 0.15` turn.
+    private static func turn(period: CFTimeInterval) -> CABasicAnimation {
+        let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+        turn.fromValue = 0
+        turn.toValue = 2 * Double.pi
+        turn.duration = period
+        turn.repeatCount = .infinity
+        turn.timingFunction = CAMediaTimingFunction(name: .linear)
+        return turn
+    }
+
+    private static func starburstPath(in b: NSRect) -> NSBezierPath {
+        let center = CGPoint(x: b.midX, y: b.midY)
+        let rayLength = min(b.width, b.height) * 0.42
         let path = NSBezierPath()
-        path.lineWidth = 2
-        path.lineCapStyle = .round
         let rayCount = 9
         for i in 0..<rayCount {
-            let angle = (CGFloat(i) / CGFloat(rayCount)) * 2 * .pi + rotation
+            let angle = (CGFloat(i) / CGFloat(rayCount)) * 2 * .pi
             path.move(to: CGPoint(x: center.x + cos(angle) * rayLength * 0.35,
                                   y: center.y + sin(angle) * rayLength * 0.35))
             path.line(to: CGPoint(x: center.x + cos(angle) * rayLength,
                                   y: center.y + sin(angle) * rayLength))
         }
-        agent.color.withAlphaComponent(alpha).setStroke()
-        path.stroke()
-    }
-
-    private func drawMonogram(_ alpha: CGFloat) {
-        let letter = agent.monogram ?? "?"
-        let color = agent.color.withAlphaComponent(alpha)
-        let d = min(bounds.width, bounds.height) * 0.72
-        let rect = NSRect(x: bounds.midX - d / 2, y: bounds.midY - d / 2, width: d, height: d)
-        let circle = NSBezierPath(ovalIn: rect)
-        color.withAlphaComponent(alpha * 0.18).setFill()
-        circle.fill()
-        color.setStroke()
-        circle.lineWidth = 1.6
-        circle.stroke()
-        let font = NSFont.systemFont(ofSize: d * 0.46, weight: .bold)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-        let size = (letter as NSString).size(withAttributes: attrs)
-        (letter as NSString).draw(at: NSPoint(x: bounds.midX - size.width / 2,
-                                              y: bounds.midY - size.height / 2),
-                                  withAttributes: attrs)
-    }
-
-    private func drawSpinner() {
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let radius = min(bounds.width, bounds.height) / 2 - 1.2
-        let start = (phase * 40).truncatingRemainder(dividingBy: 360)
-        let arc = NSBezierPath()
-        arc.appendArc(withCenter: center, radius: radius, startAngle: start, endAngle: start + 85, clockwise: false)
-        arc.lineWidth = 2
-        arc.lineCapStyle = .round
-        agent.color.setStroke()
-        arc.stroke()
+        return path
     }
 
     /// Idle: the little pixel Claude critter from Claude Code's welcome
@@ -107,14 +182,14 @@ final class ClaudeGlyphView: NSView {
         "...#.#....#.#...",
     ]
 
-    private func drawIdleLogo() {
-        let rows = Self.critter
+    private static func critterPath(in b: NSRect) -> NSBezierPath {
+        let rows = critter
         let cols = rows[0].count
         // Terminal quadrant pixels are about twice as tall as they are wide.
-        let pw = min(bounds.width / CGFloat(cols), bounds.height / CGFloat(rows.count) / 2)
+        let pw = min(b.width / CGFloat(cols), b.height / CGFloat(rows.count) / 2)
         let ph = pw * 2
-        let originX = bounds.midX - pw * CGFloat(cols) / 2
-        let originY = bounds.midY + ph * CGFloat(rows.count) / 2
+        let originX = b.midX - pw * CGFloat(cols) / 2
+        let originY = b.midY + ph * CGFloat(rows.count) / 2
         let path = NSBezierPath()
         for (r, row) in rows.enumerated() {
             for (c, ch) in row.enumerated() where ch == "#" {
@@ -123,8 +198,24 @@ final class ClaudeGlyphView: NSView {
                                        width: pw, height: ph))
             }
         }
-        agent.color.setFill()
-        path.fill()
+        return path
+    }
+
+    /// NSBezierPath → CGPath (`cgPath` needs macOS 14; we target 12).
+    private static func cgPath(_ path: NSBezierPath) -> CGPath {
+        let out = CGMutablePath()
+        var pts = [NSPoint](repeating: .zero, count: 3)
+        for i in 0..<path.elementCount {
+            switch path.element(at: i, associatedPoints: &pts) {
+            case .moveTo: out.move(to: pts[0])
+            case .lineTo: out.addLine(to: pts[0])
+            case .curveTo, .cubicCurveTo: out.addCurve(to: pts[2], control1: pts[0], control2: pts[1])
+            case .quadraticCurveTo: out.addQuadCurve(to: pts[1], control: pts[0])
+            case .closePath: out.closeSubpath()
+            @unknown default: break
+            }
+        }
+        return out
     }
 
     /// `CUBE_2D_DARK.svg` from the brand kit linked on https://cursor.com/brand.
@@ -137,26 +228,8 @@ final class ClaudeGlyphView: NSView {
     /// `#edecec` from CUBE_2D_DARK.svg.
     private static let cursorCubeFill = NSColor(srgbRed: 237.0 / 255, green: 236.0 / 255, blue: 236.0 / 255, alpha: 1)
 
-    private func drawCursorCube(_ alpha: CGFloat) {
-        let path = cursorMarkPath()
-        if state == .thinking {
-            let breathe: CGFloat = 0.9 + 0.1 * sin(phase)
-            // Same turn rate as Claude's starburst (`phase * 0.15`).
-            // NSAffineTransform applies the last call first, so the
-            // translate-to-center call is written last.
-            let turn = NSAffineTransform()
-            turn.translateX(by: bounds.midX, yBy: bounds.midY)
-            turn.rotate(byRadians: phase * 0.15)
-            turn.scale(by: breathe)
-            turn.translateX(by: -bounds.midX, yBy: -bounds.midY)
-            path.transform(using: turn as AffineTransform)
-        }
-        Self.cursorCubeFill.withAlphaComponent(alpha).setFill()
-        path.fill()
-    }
-
-    /// The commands this file actually uses: M L l h v c Z.
-    private func cursorMarkPath() -> NSBezierPath {
+    /// The commands this file actually uses: M L l h v c Z. Parsed once per size.
+    private static func cursorMarkPath(in b: NSRect) -> NSBezierPath {
         let d = Self.cursorCubePathData
         var i = d.startIndex
         func skip() {
@@ -184,10 +257,10 @@ final class ClaudeGlyphView: NSView {
         var cx: CGFloat = 0
         var cy: CGFloat = 0
         let vb = Self.cursorViewBox
-        let scale = min(bounds.width, bounds.height) * 0.92 / max(vb.width, vb.height)
+        let scale = min(b.width, b.height) * 0.92 / max(vb.width, vb.height)
         func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: bounds.midX + (x - vb.width / 2) * scale,
-                    y: bounds.midY - (y - vb.height / 2) * scale)
+            CGPoint(x: b.midX + (x - vb.width / 2) * scale,
+                    y: b.midY - (y - vb.height / 2) * scale)
         }
 
         while i < d.endIndex {

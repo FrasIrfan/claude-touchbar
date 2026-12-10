@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// Reads what T3 Code already knows: which agent thread was used last, which
 /// one is waiting on the user, and the plan-usage snapshot T3 stores after
@@ -98,9 +99,19 @@ enum T3Bridge {
         return iso.date(from: raw) ?? Date()
     }
 
+    private static var usageCache: [String: (stamp: Date?, plan: PlanUsage?)] = [:]
+
     private static func readUsage(for agent: AgentKind) -> PlanUsage? {
         guard let name = agent.cacheFileName else { return nil }
         let url = home.appendingPathComponent(".t3/caches/\(name)")
+        let stamp = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if let hit = usageCache[name], hit.stamp == stamp { return hit.plan }
+        let plan = parseUsage(url)
+        usageCache[name] = (stamp, plan)
+        return plan
+    }
+
+    private static func parseUsage(_ url: URL) -> PlanUsage? {
         guard let data = try? Data(contentsOf: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let limits = root["usageLimits"] as? [String: Any],
@@ -108,24 +119,37 @@ enum T3Bridge {
         return PlanUsage(t3Windows: windows)
     }
 
+    /// One read-only connection, kept open. Launching `sqlite3` for each of
+    /// the three queries cost about 50 ms every poll. Used from the poll's
+    /// background queue only, one call at a time.
+    private static var db: OpaquePointer?
+    private static let lock = NSLock()
+
     private static func query(_ sql: String) -> String? {
-        let db = home.appendingPathComponent(".t3/userdata/statev2.sqlite").path
-        guard FileManager.default.fileExists(atPath: db) else { return nil }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-        task.arguments = ["-readonly", db, sql]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        do {
-            try task.run()
-        } catch {
+        lock.lock()
+        defer { lock.unlock() }
+        if db == nil {
+            let path = home.appendingPathComponent(".t3/userdata/statev2.sqlite").path
+            guard FileManager.default.fileExists(atPath: path) else { return nil }
+            var handle: OpaquePointer?
+            guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
+                sqlite3_close(handle)
+                return nil
+            }
+            sqlite3_busy_timeout(handle, 200)   // T3 writes while we read (WAL)
+            db = handle
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            // A broken handle (file replaced): reopen on the next call.
+            sqlite3_close(db)
+            db = nil
             return nil
         }
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else { return nil }
-        let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (text?.isEmpty == false) ? text : nil
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, let text = sqlite3_column_text(stmt, 0) else { return nil }
+        let value = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
 }

@@ -12,24 +12,59 @@ enum GrokLog {
 
     private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
 
+    /// Turn state of every pid seen so far, and how far into the log we read.
+    /// Each poll reads only the bytes added since the last one (the old way
+    /// re-read and parsed 512 KB every second).
+    private static var states: [Int32: State] = [:]
+    private static var offset: UInt64 = 0
+    private static var partial = Data()
+    private static let lock = NSLock()
+    private static let iso: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
     static func state(pid: Int32) -> State {
-        var state = State()
+        lock.lock()
+        defer { lock.unlock() }
+        readNewLines()
+        return states[pid] ?? State()
+    }
+
+    private static func readNewLines() {
         let url = home.appendingPathComponent(".grok/logs/unified.jsonl")
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return state }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
         defer { try? handle.close() }
-        // The tail is enough: the newest turn event of a live process is recent.
         let size = (try? handle.seekToEnd()) ?? 0
-        let window: UInt64 = 512 * 1024
-        try? handle.seek(toOffset: size > window ? size - window : 0)
-        guard let data = try? handle.readToEnd(), let text = String(data: data, encoding: .utf8) else { return state }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let pidTag = "\"pid\":\(pid),"
-        for line in text.split(separator: "\n") where line.contains(pidTag) {
+        if size < offset {                       // rotated or truncated: start over
+            offset = 0
+            partial = Data()
+            states = [:]
+        }
+        if size == offset { return }
+        // First read: the tail is enough, a live turn is recent.
+        if offset == 0 && size > 512 * 1024 { offset = size - 512 * 1024 }
+        try? handle.seek(toOffset: offset)
+        guard let chunk = try? handle.readToEnd() else { return }
+        offset += UInt64(chunk.count)
+        var data = partial + chunk
+        // Keep a line cut off at the end for the next read.
+        if let lastNewline = data.lastIndex(of: 0x0A) {
+            partial = data.subdata(in: data.index(after: lastNewline)..<data.endIndex)
+            data = data.subdata(in: data.startIndex..<data.index(after: lastNewline))
+        } else {
+            partial = data
+            return
+        }
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        for line in text.split(separator: "\n") {
             guard line.contains("turn started") || line.contains("turn.complete") || line.contains("stop a turn"),
                   let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let msg = obj["msg"] as? String else { continue }
+                  let msg = obj["msg"] as? String,
+                  let pid = (obj["pid"] as? NSNumber)?.int32Value else { continue }
             let ts = (obj["ts"] as? String).flatMap { iso.date(from: $0) }
+            var state = states[pid] ?? State()
             switch msg {
             case "agent-host live turn started":
                 state.working = true
@@ -43,16 +78,19 @@ enum GrokLog {
                 }
                 state.workStart = nil
             default:
-                break
+                continue
             }
+            states[pid] = state
         }
-        return state
     }
+}
 
-    /// "grok-4.7 · medium" from `~/.grok/config.toml`, when set there.
-    static func modelLabel() -> String? {
+extension GrokLog {
+    /// Model and effort from `[models]` in `~/.grok/config.toml`. `/model`
+    /// saves the default there, so this follows switches made in Grok too.
+    static func currentModel() -> (model: String?, effort: String?) {
         let url = home.appendingPathComponent(".grok/config.toml")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return (nil, nil) }
         var inModels = false
         var model: String?
         var effort: String?
@@ -66,7 +104,96 @@ enum GrokLog {
             if key == "default" { model = value.components(separatedBy: "[").first }
             if key == "default_reasoning_effort" { effort = value }
         }
-        guard let model, !model.isEmpty else { return nil }
-        return [model, effort].compactMap { $0 }.joined(separator: " · ")
+        return (model, effort)
+    }
+
+    /// Models Grok offers, in its own order, from the list it caches.
+    static func models() -> [AgentModels.Option] {
+        let url = home.appendingPathComponent(".grok/agent-host/models_cache.json")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = root["models"] else { return [] }
+        // An object keyed "0000", "0001", … in list order (or a plain list).
+        let list: [[String: Any]]
+        if let array = raw as? [[String: Any]] {
+            list = array
+        } else if let byIndex = raw as? [String: [String: Any]] {
+            list = byIndex.keys.sorted().compactMap { byIndex[$0] }
+        } else {
+            return []
+        }
+        return list.compactMap { m in
+            guard let id = m["name"] as? String, id != "default",
+                  m["supportsAgent"] as? Bool != false else { return nil }
+            let name = (m["clientDisplayName"] as? String) ?? id
+            return AgentModels.Option(id: id, name: name)
+        }
+    }
+
+    /// Plan usage from `agent usage --json`: one weekly window on Grok plans.
+    static func planUsage() -> PlanUsage? {
+        let candidates = [".local/bin/agent", ".grok/bin/agent-host"].map { home.appendingPathComponent($0).path }
+        guard let exe = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: exe)
+        task.arguments = ["usage", "--json"]
+        task.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        do { try task.run() } catch { return nil }
+        // Don't hang the poll on a slow network call.
+        let deadline = Date().addingTimeInterval(20)
+        while task.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        if task.isRunning { task.terminate(); return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["status"] as? String == "ok",
+              let percent = (root["usedPercent"] as? NSNumber)?.doubleValue else { return nil }
+        let iso = ISO8601DateFormatter()
+        let reset = (root["resetsAt"] as? String).flatMap { iso.date(from: $0) }
+        let window = PlanUsage.Window(percent: percent, resetsAt: reset)
+        // Grok reports one window; its `period` says which.
+        if root["period"] as? String == "weekly" {
+            return PlanUsage(fiveHour: nil, sevenDay: window)
+        }
+        return PlanUsage(fiveHour: window, sevenDay: nil)
+    }
+}
+
+/// Model and effort choices for an agent other than Claude, and what is set now.
+struct AgentModels: Equatable {
+    struct Option: Equatable {
+        var id: String
+        var name: String
+    }
+    var model: String?
+    var effort: String?
+    var models: [Option]
+    var efforts: [String]
+
+    var modelName: String {
+        guard let model else { return "Model" }
+        return models.first(where: { $0.id == model })?.name ?? model
+    }
+    var effortName: String { effort.map { "\($0) effort" } ?? "Effort" }
+
+    /// Re-read only when config.toml or the model cache changes on disk.
+    private static var cached: (stamp: [Date?], value: AgentModels)?
+    private static let lock = NSLock()
+
+    static func grok() -> AgentModels {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let stamp = [".grok/config.toml", ".grok/agent-host/models_cache.json"].map {
+            (try? FileManager.default.attributesOfItem(atPath: home.appendingPathComponent($0).path))?[.modificationDate] as? Date
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached, cached.stamp == stamp { return cached.value }
+        let now = GrokLog.currentModel()
+        let value = AgentModels(model: now.model, effort: now.effort,
+                                models: GrokLog.models(), efforts: ["low", "medium", "high", "xhigh"])
+        cached = (stamp, value)
+        return value
     }
 }

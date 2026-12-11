@@ -128,6 +128,16 @@
 <img src="docs/images/sessions.png" alt="Status view with the session switcher showing 2 sessions, Done in demo-app, and a badge on the icon" width="100%">
 <img src="docs/images/session-list.png" alt="Session switcher: claude-touchbar working, demo-app done" width="100%">
 
+**Grok Build, aka Cursor.** Grok gets its own icon, the cube, and its own color. While it works the cube turns and the bar shows what it's doing, with the turn time:
+
+<img src="docs/images/grok-working.png" alt="Grok Build working in Cursor: the turning cube, Grok · Thinking… 3s, acme-app · Edit · README.md" width="100%">
+
+When it's done the cube stops and the bar says so, with how long the turn took:
+
+<img src="docs/images/grok-done.png" alt="Grok Build done: the cube, Grok · Done ✓ 6s, acme-app, and a badge counting the other sessions" width="100%">
+
+<sub>These are Cursor's agent chat running a Grok model. Grok in Terminal (the <code>agent</code> command) shows the same cube, with <b>esc</b>, model and effort buttons and its weekly usage ring. See <a href="#other-agents">Other agents</a>.</sub>
+
 ## Install
 
 **You need** a MacBook Pro with a Touch Bar, macOS 12 or later, and [Claude Code](https://docs.anthropic.com/en/docs/claude-code).

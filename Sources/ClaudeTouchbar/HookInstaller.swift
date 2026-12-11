@@ -17,7 +17,12 @@ enum HookInstaller {
     /// so it's kept just as a fallback. Our hook never answers, it only
     /// listens: the usual prompt still appears.
     static let events = ["SessionStart", "SessionEnd", "Notification", "Stop",
-                         "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest"]
+                         "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest",
+                         "SubagentStart", "SubagentStop", "PreCompact"]
+    /// Grok runs the hooks above too (it reads ~/.claude/settings.json). These
+    /// are Grok's own, so they go in Grok's hook folder, not Claude's settings.
+    static let grokOnlyEvents = ["StopFailure", "StopCancelled", "PostCompact"]
+    static var grokHooksURL: URL { home.appendingPathComponent(".grok/hooks/claude-touchbar.json") }
     static let relayName = "claude-touchbar-relay.sh"
     static let statusLineName = "claude-touchbar-statusline.sh"
     static let launchAgentLabel = "com.frasirfan.claudetouchbar"
@@ -93,7 +98,19 @@ enum HookInstaller {
         }
         try writeSettings(settings)
 
-        // 4. Start at login.
+        // 4. Grok's own events, when Grok is installed.
+        if fm.fileExists(atPath: home.appendingPathComponent(".grok").path) {
+            try fm.createDirectory(at: grokHooksURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var grokHooks: [String: Any] = [:]
+            for event in grokOnlyEvents {
+                grokHooks[event] = [["hooks": [["type": "command", "command": relayURL.path]]]]
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["hooks": grokHooks],
+                                                  options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: grokHooksURL, options: .atomic)
+        }
+
+        // 5. Start at login.
         try fm.createDirectory(at: launchAgentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let agent: [String: Any] = [
             "Label": launchAgentLabel,
@@ -108,6 +125,7 @@ enum HookInstaller {
 
     static func uninstall() throws {
         let fm = FileManager.default
+        try? fm.removeItem(at: grokHooksURL)
         if fm.fileExists(atPath: settingsURL.path) {
             var settings = try readSettings()
             if var hooks = settings["hooks"] as? [String: Any] {

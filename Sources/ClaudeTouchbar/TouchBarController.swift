@@ -10,7 +10,7 @@ import AppKit
 ///   permission (auto):   [esc] [✳] [Needs permission] [Allow Once] [Always Allow] [Reject]
 final class TouchBarController: NSObject, NSTouchBarDelegate,
                                 NSScrubberDataSource, NSScrubberDelegate, NSScrubberFlowLayoutDelegate {
-    enum Status: Equatable {
+    enum Status: String, Codable, Equatable {
         case ready, thinking, permission, attention, done
 
         var glyphState: ClaudeGlyphView.State {
@@ -23,7 +23,20 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     }
 
     /// What fills the full-width bar: a model/effort picker, or plan usage.
-    private enum Picker { case none, model, effort, usage }
+    private enum Picker { case none, model, effort, usage, sessions }
+
+    /// One entry in the session switcher.
+    struct SessionChoice: Equatable {
+        var key: String
+        var title: String
+        var agent: AgentKind
+        var status: Status
+        var focus: Focus
+        var isShown: Bool
+    }
+    private var sessionChoices: [SessionChoice] = []
+    private var sessionsButton: NSButton?
+    private weak var liveScrubber: NSScrubber?
 
     private let sessionInfo: SessionInfo
     private let config = Config.load()
@@ -55,6 +68,34 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     /// You opened the bar and haven't closed it: keep it open across agent
     /// and window switches, and open it again when the icon comes back.
     private var keepOpen = false
+
+    /// Claude-only bits of the bar, from hooks and the status line.
+    struct Extras: Equatable {
+        /// Second line: what it's doing, tasks, or context · cost · lines.
+        var detail: String?
+        /// Replaces the plain status: "Compacting…", "Stopped", "Failed · …".
+        var note: String?
+        /// Claude's permission mode, for the mode button.
+        var mode: String?
+        var contextPercent: Double?
+        /// The session's terminal, so keys go to its tab.
+        var tty: String?
+        /// Where tapping the status takes you.
+        var focus: Focus?
+    }
+
+    enum Focus: Equatable {
+        case session(host: String?, tty: String?)
+        case t3
+    }
+    private var extras = Extras()
+    private var escButton: NSButton?
+    private var detailLabel: NSTextField?
+    private var modeButton: NSButton?
+    /// Shift+Tab sent: AppDelegate shows the next mode right away.
+    var onCycleMode: (() -> Void)?
+    private var backgroundCount = 0
+    private var backgroundNeedsYou = false
 
     /// Who the bar is showing. Claude keeps the pixel critter; other agents
     /// get their own mark, and the usage ring follows this agent.
@@ -107,6 +148,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         item.view = button
         trayItem = item
         trayGlyph = glyph
+        glyph.setBadge(backgroundCount, alert: backgroundNeedsYou)
         SystemModalTouchBar.addToControlStrip(item)
         reassertTrayIcon(after: 1)   // the very first add doesn't always show
     }
@@ -127,8 +169,15 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     /// `.attention` only blinks the icon (T3 is waiting, but the answer is a
     /// click in that app, not a key we should type).
     func present(agent: AgentKind, status: Status, host: String?, tool: String?,
-                 workStart: Date? = nil, lastDuration: TimeInterval? = nil, models: AgentModels? = nil) {
+                 workStart: Date? = nil, lastDuration: TimeInterval? = nil, models: AgentModels? = nil,
+                 extras: Extras = Extras()) {
         let agentChanged = self.agent != agent
+        // Items that come and go (detail, mode, compact) need a new layout.
+        let layoutChanged = (extras.detail == nil) != (self.extras.detail == nil)
+            || (extras.mode == nil) != (self.extras.mode == nil)
+            || Self.canCompact(extras) != Self.canCompact(self.extras)
+        let extrasChanged = extras != self.extras
+        self.extras = extras
         self.agent = agent
         let newModels = applyChoice(models, for: agent)
         let modelsChanged = newModels != agentModels
@@ -169,9 +218,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         } else if modelsChanged && agent != .claude && hadModels != (newModels != nil)
                     && isExpandedVisible && picker == .none && self.status != .permission {
             expand()
-        } else if (agentChanged && !statusChanged) || timerChanged || modelsChanged {
+        } else if layoutChanged && isExpandedVisible && picker == .none && self.status != .permission {
+            expand()
+        } else if (agentChanged && !statusChanged) || timerChanged || modelsChanged || extrasChanged {
             refreshLabels()
         }
+        relayoutIfNeeded()
     }
 
     /// Latest plan numbers for an agent: Claude's status line, T3's cache,
@@ -201,7 +253,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     }
 
     private var modelTitle: String { agent == .claude ? sessionInfo.modelName : (agentModels?.modelName ?? "Model") }
-    private var effortTitle: String { agent == .claude ? sessionInfo.effortName : (agentModels?.effortName ?? "Effort") }
+    /// Just the level next to the model ("high"), to leave room on the bar.
+    private var effortTitle: String {
+        if agent == .claude { return sessionInfo.effort ?? "effort" }
+        guard let m = agentModels else { return "effort" }
+        return (m.effort ?? "effort") + (m.fast == true ? " · fast" : "")
+    }
 
     /// Whether our expanded bar is really on screen. Closing it with the
     /// system ✕ doesn't tell us, so ask the bar rather than trust expandedBar.
@@ -266,6 +323,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             expand()
         }
         refreshLabels()
+        relayoutIfNeeded()
     }
 
     private var statusText: String {
@@ -279,27 +337,55 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             text = "Needs permission"
             if let tool = permissionTool { text += " · " + Self.toolLabel(tool) }
         case .thinking:
-            text = "Thinking…"
+            text = extras.note ?? "Thinking…"
             if let start = workStart { text += " " + Self.format(Date().timeIntervalSince(start)) }
         case .done:
-            text = "Done ✓"
+            text = extras.note ?? "Done ✓"
             if let d = lastDuration { text += " " + Self.format(d) }
         }
         return prefix + text
     }
 
+    /// The main view's items depend on busy/idle and on what Claude reports:
+    /// swap them in place when that changes (a crossfade, no slide).
+    private func relayoutIfNeeded() {
+        guard picker == .none, let bar = expandedBar, bar.isVisible,
+              bar.defaultItemIdentifiers != expandedItemIdentifiers() else { return }
+        expand()
+    }
+
+    /// Runs every second while the timer counts: set only what changed, since
+    /// each change makes AppKit lay the Touch Bar out again.
     private func refreshLabels() {
-        statusLabel?.stringValue = statusText
-        statusLabel?.textColor = agent.color
-        modelButton?.title = modelTitle
-        effortButton?.title = effortTitle
+        Self.set(statusLabel, statusText)
+        Self.set(detailLabel, extras.detail ?? "")
+        Self.set(modeButton, Self.modeTitle(extras.mode))
+        Self.set(escButton, escTitle)
+        if statusLabel?.textColor != agent.color { statusLabel?.textColor = agent.color }
+        Self.set(modelButton, modelTitle)
+        Self.set(effortButton, effortTitle)
         // Greyed out while Claude is working; tappable once it's idle.
-        modelButton?.isEnabled = !isBusy
-        effortButton?.isEnabled = !isBusy
+        if modelButton?.isEnabled == isBusy { modelButton?.isEnabled = !isBusy }
+        if effortButton?.isEnabled == isBusy { effortButton?.isEnabled = !isBusy }
         // Usage: the ring, and the meters' "resets in …" countdown.
-        usageButton?.image = UsageRing.image(usage, accent: agent.color)
-        fiveHourMeter?.usageWindow = usage?.fiveHour
-        weekMeter?.usageWindow = usage?.sevenDay
+        if let usageButton {
+            let ring = UsageRing.image(usage, accent: agent.color)
+            if usageButton.image !== ring { usageButton.image = ring }
+        }
+        updateAccessibility()
+        // The meters count down to the reset, so they redraw while open.
+        if picker == .usage {
+            fiveHourMeter?.usageWindow = usage?.fiveHour
+            weekMeter?.usageWindow = usage?.sevenDay
+        }
+    }
+
+    private static func set(_ field: NSTextField?, _ text: String) {
+        if let field, field.stringValue != text { field.stringValue = text }
+    }
+
+    private static func set(_ button: NSButton?, _ text: String) {
+        if let button, button.title != text { button.title = text }
     }
 
     /// New numbers for the agent shown. Called on the main thread.
@@ -326,6 +412,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     }
 
     // MARK: - Expanded view
+
+    /// A Claude session just started: open the bar on it, as if the icon was
+    /// tapped. Left alone while a prompt or a picker is up.
+    func openForNewSession() {
+        showTrayIcon()
+        guard status != .permission, picker == .none else { return }
+        ActivityLog.write("open bar: session started")
+        autoOpened = false
+        keepOpen = true
+        expand()
+    }
 
     @objc private func tapTray() {
         ActivityLog.write("tap tray status=\(status) barShowing=\(isExpandedVisible)")
@@ -372,14 +469,24 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             if usage?.sevenDay != nil || usage == nil { ids += [.fixedSpaceLarge, .weekMeter] }
             return ids
         }
+        if picker == .sessions { return [.back, .scrubber] }
         if picker != .none { return [.back, .pickerTitle, .scrubber] }
+        let detail: [NSTouchBarItem.Identifier] = extras.detail == nil ? [] : [.detail]
+        // The switcher sits on the left, next to esc, under the left hand.
+        let left: [NSTouchBarItem.Identifier] = [.escKey]
+            + (sessionChoices.count >= 2 ? [.sessionsButton] : []) + [.glyph, .status]
+        let ring: [NSTouchBarItem.Identifier] = usage == nil ? [] : [.usageButton]
         if agent != .claude {
-            return [.escKey, .glyph, .status]
-                + (agentModels == nil ? [] : [.modelButton, .effortButton])
-                + (usage == nil ? [] : [.usageButton])
+            return left + detail
+                + (agentModels == nil || isBusy ? [] : [.modelButton, .effortButton]) + ring
         }
-        return [.escKey, .glyph, .status, .modelButton, .effortButton]
-            + (usage == nil ? [] : [.usageButton])
+        let mode: [NSTouchBarItem.Identifier] = extras.mode == nil ? [] : [.modeButton]
+        // Working: model and effort can't change, so their room goes to what
+        // Claude is doing. Idle: the controls, and compact when context is high.
+        if isBusy { return left + detail + mode + ring }
+        return left + detail + mode
+            + (Self.canCompact(extras) ? [.compactButton] : [])
+            + [.modelButton, .effortButton] + ring
     }
 
     private func collapse() {
@@ -406,6 +513,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     private func clearItems() {
         expandedGlyph = nil
         statusLabel = nil
+        detailLabel = nil
+        sessionsButton = nil
+        modeButton = nil
+        escButton = nil
         modelButton = nil
         effortButton = nil
         usageButton = nil
@@ -418,7 +529,31 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         switch identifier {
         case .escKey:
             // A system-modal bar hides the physical Esc, so draw our own.
-            return button(identifier, "esc", #selector(pressEscape))
+            let item = button(identifier, escTitle, #selector(pressEscape))
+            escButton = item.view as? NSButton
+            return item
+        case .detail:
+            let item = label(identifier, extras.detail ?? "", weight: .regular, color: NSColor(white: 0.62, alpha: 1))
+            detailLabel = item.view as? NSTextField
+            detailLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+            detailLabel?.lineBreakMode = .byTruncatingTail
+            if let v = detailLabel { addFocusTap(v) }
+            detailLabel?.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            detailLabel?.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
+            // When the bar is full, the detail line goes first.
+            item.visibilityPriority = .low
+            return item
+        case .modeButton:
+            let item = button(identifier, Self.modeTitle(extras.mode), #selector(cycleMode))
+            modeButton = item.view as? NSButton
+            if extras.mode == "plan" || extras.mode == "bypassPermissions" {
+                modeButton?.bezelColor = NSColor(srgbRed: 0.30, green: 0.22, blue: 0.45, alpha: 1)
+            }
+            return item
+        case .compactButton:
+            let item = button(identifier, "compact", #selector(compact))
+            (item.view as? NSButton)?.bezelColor = NSColor(srgbRed: 0.45, green: 0.30, blue: 0.10, alpha: 1)
+            return item
         case .glyph:
             let item = NSCustomTouchBarItem(identifier: identifier)
             let glyph = ClaudeGlyphView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
@@ -426,10 +561,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             glyph.state = status.glyphState
             expandedGlyph = glyph
             item.view = glyph
+            addFocusTap(glyph)
             return item
         case .status:
             let item = label(identifier, statusText, weight: .medium, color: agent.color)
             statusLabel = item.view as? NSTextField
+            if let v = statusLabel { addFocusTap(v) }
             return item
         case .modelButton:
             let item = button(identifier, modelTitle, #selector(openModelPicker))
@@ -444,12 +581,25 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         case .usageButton:
             // A small ring instead of a text pill: plan usage at a glance.
             let item = NSCustomTouchBarItem(identifier: identifier)
+            item.visibilityPriority = .high
             let button = NSButton(image: UsageRing.image(usage, accent: agent.color), target: self, action: #selector(openUsage))
             button.imagePosition = .imageOnly
             button.translatesAutoresizingMaskIntoConstraints = false
             button.widthAnchor.constraint(equalToConstant: 44).isActive = true
             item.view = button
             usageButton = button
+            return item
+        case .sessionsButton:
+            let item = NSCustomTouchBarItem(identifier: identifier)
+            item.visibilityPriority = .high
+            let button = NSButton(title: "", target: self, action: #selector(openSessions))
+            button.image = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: "Sessions")
+            button.imagePosition = .imageLeading
+            button.translatesAutoresizingMaskIntoConstraints = false
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 72).isActive = true
+            sessionsButton = button
+            styleSessionsButton()
+            item.view = button
             return item
         case .usageTitle:
             let title = agent == .claude ? "Usage" : "\(agent.displayName) usage"
@@ -493,6 +643,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             scrubber.showsAdditionalContentIndicators = true
             scrubber.dataSource = self
             scrubber.delegate = self
+            liveScrubber = scrubber
             scrubber.translatesAutoresizingMaskIntoConstraints = false
             scrubber.widthAnchor.constraint(equalToConstant: 780).isActive = true
             scrubber.reloadData()
@@ -530,6 +681,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         if agent != .claude {
             guard let m = agentModels else { return }
             pickerOptions = kind == .model ? m.models.map(\.id) : m.efforts
+            // Grok's faster serving tier is a setting on the model.
+            if kind == .effort && m.modelSupportsFast { pickerOptions.append(Self.fastOption) }
         } else {
             pickerOptions = kind == .model ? config.models : config.efforts
         }
@@ -552,12 +705,45 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         switch which {
         case "usage": openUsage()
         case "bar": tapTray()
+        case "sessions": openSessions()
         default: openPicker(which == "effort" ? .effort : .model)
         }
     }
 
     @objc private func closePicker() {
         picker = .none
+        expand()
+    }
+
+    /// The switcher's button: how many sessions, red when one needs you.
+    private func styleSessionsButton() {
+        guard let button = sessionsButton else { return }
+        button.title = "\(sessionChoices.count)"
+        let waiting = sessionChoices.filter { !$0.isShown && ($0.status == .permission || $0.status == .attention) }.count
+        button.bezelColor = waiting > 0 ? Self.needsYouColor : nil
+        button.setAccessibilityLabel("\(sessionChoices.count) sessions" + (waiting > 0 ? ", \(waiting) need you" : "") + ". Switch session")
+    }
+
+    func setSessions(_ choices: [SessionChoice]) {
+        guard choices != sessionChoices else { return }
+        let countChanged = (choices.count >= 2) != (sessionChoices.count >= 2)
+        sessionChoices = choices
+        styleSessionsButton()
+        if picker == .sessions {
+            pickerOptions = choices.map(\.key)
+            if choices.isEmpty { closePicker() } else { liveScrubber?.reloadData() }
+        } else if countChanged {
+            relayoutIfNeeded()
+        }
+    }
+
+    /// Switching sessions types nothing, so it works while one is working.
+    @objc private func openSessions() {
+        ActivityLog.write("open sessions (\(sessionChoices.count))")
+        guard status != .permission, !sessionChoices.isEmpty else { return }
+        keepOpen = true
+        pickerOptions = sessionChoices.map(\.key)
+        picker = .sessions
         expand()
     }
 
@@ -569,12 +755,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         case .effort:
             let now = agent == .claude ? sessionInfo.effort : agentModels?.effort
             return now.flatMap { pickerOptions.firstIndex(of: $0) }
+        case .sessions: return sessionChoices.firstIndex { $0.isShown }
         case .none, .usage: return nil
         }
     }
 
     private func optionTitle(_ index: Int) -> String {
         let option = pickerOptions[index]
+        if picker == .sessions, index < sessionChoices.count {
+            let c = sessionChoices[index]
+            return c.title + "  " + Self.shortStatus(c.status)
+        }
         guard picker == .model else { return option }
         if agent != .claude {
             return agentModels?.models.first(where: { $0.id == option })?.name ?? option
@@ -587,7 +778,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     func scrubber(_ scrubber: NSScrubber, viewForItemAt index: Int) -> NSScrubberItemView {
         let view = scrubber.makeItem(withIdentifier: .option, owner: nil) as? OptionItemView
             ?? OptionItemView(frame: .zero)
-        view.configure(title: optionTitle(index), isCurrent: index == currentPickerIndex, agent: agent)
+        if picker == .sessions, index < sessionChoices.count {
+            // Sessions waiting on you stand out in red, whichever agent.
+            let c = sessionChoices[index]
+            view.configure(title: optionTitle(index), isCurrent: c.isShown, agent: c.agent,
+                           alert: c.status == .permission || c.status == .attention)
+            view.setAccessibilityLabel("\(c.agent.displayName) session \(c.title), \(Self.shortStatus(c.status))")
+            return view
+        }
+        let isFast = pickerOptions[index] == Self.fastOption
+        view.configure(title: optionTitle(index),
+                       isCurrent: isFast ? agentModels?.fast == true : index == currentPickerIndex, agent: agent)
         return view
     }
 
@@ -599,8 +800,27 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     func scrubber(_ scrubber: NSScrubber, didSelectItemAt index: Int) {
         ActivityLog.write("selected index \(index) status=\(status) picker=\(picker)")
+        if picker == .sessions {
+            guard index < sessionChoices.count else { return }
+            let choice = sessionChoices[index]
+            ActivityLog.write("switch to session \(choice.title)")
+            extras.focus = choice.focus
+            focusSession()
+            picker = .none
+            expand()
+            return
+        }
         guard index >= 0 && index < pickerOptions.count, !isBusy else { return }
         let option = pickerOptions[index]
+        if option == Self.fastOption, var m = agentModels, let model = m.model {
+            let on = !(m.fast ?? false)
+            m.fast = on
+            agentModels = m
+            sendToTerminal(["/model \(model)[fast=\(on)]"])
+            picker = .none
+            expand()
+            return
+        }
         let command: String
         if picker == .model {
             command = "/model \(option)"
@@ -623,7 +843,114 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     // MARK: - Keystrokes into the terminal
 
-    @objc private func pressEscape() { KeySender.tap(KeySender.escape) }
+    /// Esc interrupts Claude. Grok ignores Esc mid-turn; Ctrl+C stops it.
+    private var escTitle: String { agent == .grok && status == .thinking ? "stop" : "esc" }
+
+    @objc private func pressEscape() {
+        let grokStop = agent == .grok && status == .thinking
+        // The bar stays up over any app: send the key to the session's window.
+        withTerminalFrontmost {
+            if grokStop { KeySender.tap(KeySender.cKey, flags: .maskControl) } else { KeySender.tap(KeySender.escape) }
+        }
+    }
+
+    /// Shift+Tab: Claude's own key for the next permission mode.
+    @objc private func cycleMode() {
+        ActivityLog.write("cycle mode from \(extras.mode ?? "-")")
+        if withTerminalFrontmost({ KeySender.tap(KeySender.tabKey, flags: .maskShift) }) { onCycleMode?() }
+    }
+
+    @objc private func compact() {
+        guard !isBusy else { return }
+        sendToTerminal(["/compact"])
+    }
+
+    static let fastOption = "fast"
+    static let needsYouColor = NSColor(srgbRed: 0.72, green: 0.20, blue: 0.17, alpha: 1)
+
+    /// What VoiceOver reads for the icon, the status and the ring.
+    private func updateAccessibility() {
+        let what = "\(agent.displayName), \(statusText)" + (extras.detail.map { ", \($0)" } ?? "")
+        expandedGlyph?.setAccessibilityLabel(what + ". Go to session")
+        statusLabel?.setAccessibilityLabel(what + ". Go to session")
+        trayGlyph?.setAccessibilityLabel(what)
+        if let u = usage {
+            var parts: [String] = []
+            if let f = u.fiveHour { parts.append("\(Int(f.currentPercent))% of 5 hour limit") }
+            if let w = u.sevenDay { parts.append("\(Int(w.currentPercent))% of weekly limit") }
+            usageButton?.setAccessibilityLabel("Plan usage: " + parts.joined(separator: ", "))
+        }
+        escButton?.setAccessibilityLabel(escTitle == "stop" ? "Stop Grok" : "Escape")
+    }
+
+    static func shortStatus(_ s: Status) -> String {
+        switch s {
+        case .thinking: return "working"
+        case .permission, .attention: return "needs you"
+        case .done: return "done"
+        case .ready: return "idle"
+        }
+    }
+
+    /// Tap the mark, status or session name: go to that session, its app
+    /// and (in Terminal) its tab, from whatever app you're in.
+    private func addFocusTap(_ view: NSView) {
+        let tap = NSClickGestureRecognizer(target: self, action: #selector(focusSession))
+        tap.allowedTouchTypes = .direct
+        view.addGestureRecognizer(tap)
+    }
+
+    @objc private func focusSession() {
+        ActivityLog.write("focus session \(String(describing: extras.focus))")
+        switch extras.focus {
+        case .t3:
+            Self.bringForward(AgentKind.t3BundleID)
+        case .session(let host, let tty):
+            let bundle = host ?? AgentKind.terminalBundleID
+            if bundle == AgentKind.terminalBundleID, let tty {
+                // Terminal picks the tab and comes forward itself.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if !TerminalForeground.select(tty: tty, bringForward: true) {
+                        DispatchQueue.main.async { Self.bringForward(bundle) }
+                    }
+                }
+            } else {
+                Self.bringForward(bundle)
+            }
+        case nil:
+            if let hostApp { Self.bringForward(hostApp) }
+        }
+    }
+
+    /// Opening the app (like a Dock click) brings it forward even while we're
+    /// in the background, where activate() alone may be ignored.
+    static func bringForward(_ bundle: String) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return }
+        let conf = NSWorkspace.OpenConfiguration()
+        conf.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: conf)
+    }
+
+    /// Context this full and Claude is idle: offer /compact.
+    static func canCompact(_ e: Extras) -> Bool { (e.contextPercent ?? 0) >= 70 }
+
+    static func modeTitle(_ mode: String?) -> String {
+        switch mode {
+        case "acceptEdits": return "auto-edit"
+        case "plan": return "plan"
+        case "bypassPermissions": return "bypass"
+        case "auto": return "auto"
+        default: return "ask"
+        }
+    }
+
+    /// Sessions working or waiting in the background: a badge on the icon.
+    func setBackground(count: Int, needsYou: Bool) {
+        guard count != backgroundCount || needsYou != backgroundNeedsYou else { return }
+        backgroundCount = count
+        backgroundNeedsYou = needsYou
+        trayGlyph?.setBadge(count, alert: needsYou)
+    }
 
     @objc private func allowOnce() { answer("Allow Once") { KeySender.type("1") } }
     @objc private func alwaysAllow() { answer("Always Allow") { KeySender.type("2") } }
@@ -677,6 +1004,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             statusLabel?.stringValue = "Can't find Claude's window"
             return false
         }
+        // Terminal: bring this session's own tab forward first, so the keys
+        // don't land in whatever tab is selected.
+        if targetID == AgentKind.terminalBundleID, let tty = extras.tty {
+            let found = TerminalForeground.select(tty: tty)
+            ActivityLog.write("select tab \(tty): \(found)")
+        }
         if front == targetID {
             ActivityLog.write("typing into \(target.localizedName ?? targetID) (already in front)")
             send()
@@ -718,13 +1051,14 @@ final class OptionItemView: NSScrubberItemView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func configure(title: String, isCurrent: Bool, agent: AgentKind = .claude) {
+    func configure(title: String, isCurrent: Bool, agent: AgentKind = .claude, alert: Bool = false) {
         label.stringValue = title
         label.textColor = isCurrent ? agent.textOnColor : .white
-        label.font = .systemFont(ofSize: 15, weight: isCurrent ? .semibold : .regular)
+        label.font = .systemFont(ofSize: 15, weight: isCurrent || alert ? .semibold : .regular)
         layer?.backgroundColor = (isCurrent
             ? agent.color
-            : NSColor(white: 0.24, alpha: 1)).cgColor
+            : alert ? TouchBarController.needsYouColor : NSColor(white: 0.24, alpha: 1)).cgColor
+        setAccessibilityLabel(title + (isCurrent ? ", current" : ""))
     }
 }
 
@@ -766,6 +1100,10 @@ private extension NSTouchBarItem.Identifier {
     static let modelButton = Self("com.frasirfan.claudetouchbar.model")
     static let effortButton = Self("com.frasirfan.claudetouchbar.effort")
     static let usageButton = Self("com.frasirfan.claudetouchbar.usage")
+    static let detail = Self("com.frasirfan.claudetouchbar.detail")
+    static let modeButton = Self("com.frasirfan.claudetouchbar.mode")
+    static let compactButton = Self("com.frasirfan.claudetouchbar.compact")
+    static let sessionsButton = Self("com.frasirfan.claudetouchbar.sessions")
     static let usageTitle = Self("com.frasirfan.claudetouchbar.usage.title")
     static let fiveHourMeter = Self("com.frasirfan.claudetouchbar.usage.five-hour")
     static let weekMeter = Self("com.frasirfan.claudetouchbar.usage.week")

@@ -10,6 +10,7 @@ enum TerminalForeground {
     struct Process_: Equatable {
         var name: String
         var pid: Int32
+        var tty: String
     }
 
     /// NSAppleScript isn't thread-safe: compile and run it on this queue only.
@@ -20,6 +21,32 @@ enum TerminalForeground {
         queue.sync {
             guard let tty = selectedTTY() else { return nil }
             return foreground(ofTTY: tty)
+        }
+    }
+
+    /// Bring the Terminal tab on this tty to the front, so keys typed from
+    /// the bar land in that session even when you were in another tab or app.
+    @discardableResult
+    static func select(tty: String, bringForward: Bool = false) -> Bool {
+        queue.sync {
+            let source = """
+            set bringForward to \(bringForward)
+            tell application "Terminal"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        if tty of t is "\(tty)" then
+                            set selected of t to true
+                            set index of w to 1
+                            if bringForward then activate
+                            return true
+                        end if
+                    end repeat
+                end repeat
+                return false
+            end tell
+            """
+            var error: NSDictionary?
+            return NSAppleScript(source: source)?.executeAndReturnError(&error).booleanValue ?? false
         }
     }
 
@@ -49,7 +76,7 @@ enum TerminalForeground {
         // Prefer the group leader (the command you typed), not a child it ran.
         guard let p = fg.first(where: { $0.kp_proc.p_pid == $0.kp_eproc.e_pgid }) ?? fg.first else { return nil }
         let pid = p.kp_proc.p_pid
-        return Process_(name: name(of: pid) ?? comm(p), pid: pid)
+        return Process_(name: name(of: pid) ?? comm(p), pid: pid, tty: path)
     }
 
     /// The name the command was run by (argv[0]), as `ps` shows it. The file

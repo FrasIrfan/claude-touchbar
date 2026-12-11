@@ -16,6 +16,9 @@ enum GrokLog {
     /// Each poll reads only the bytes added since the last one (the old way
     /// re-read and parsed 512 KB every second).
     private static var states: [Int32: State] = [:]
+    /// Grok session id each `agent` pid runs, from the log's `sid` field: the
+    /// key that matches a Terminal tab to Grok's hook events.
+    private static var sessions: [Int32: String] = [:]
     private static var offset: UInt64 = 0
     private static var partial = Data()
     private static let lock = NSLock()
@@ -30,6 +33,27 @@ enum GrokLog {
         defer { lock.unlock() }
         readNewLines()
         return states[pid] ?? State()
+    }
+
+    static func sessionID(pid: Int32) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        readNewLines()
+        return sessions[pid]
+    }
+
+    /// "20.1M tokens" for a Grok session, from its usage file.
+    static func tokensLabel(session: String) -> String? {
+        let url = home.appendingPathComponent(".grok/agent-host/sessions/\(session)/usage.json")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let total = ((root["session"] as? [String: Any])?["totalTokens"] as? NSNumber)?.doubleValue,
+              total > 0 else { return nil }
+        switch total {
+        case 1_000_000...: return String(format: "%.1fM tokens", total / 1_000_000)
+        case 1_000...: return String(format: "%.0fk tokens", total / 1_000)
+        default: return "\(Int(total)) tokens"
+        }
     }
 
     private static func readNewLines() {
@@ -59,6 +83,7 @@ enum GrokLog {
         }
         guard let text = String(data: data, encoding: .utf8) else { return }
         for line in text.split(separator: "\n") {
+            if let (pid, sid) = pidAndSession(line) { sessions[pid] = sid }
             guard line.contains("turn started") || line.contains("turn.complete") || line.contains("stop a turn"),
                   let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let msg = obj["msg"] as? String,
@@ -83,17 +108,29 @@ enum GrokLog {
             states[pid] = state
         }
     }
+
+    /// `"pid":123,` and `"sid":"…"` without parsing the whole JSON line.
+    private static func pidAndSession(_ line: Substring) -> (Int32, String)? {
+        guard let sidRange = line.range(of: "\"sid\":\""),
+              let pidRange = line.range(of: "\"pid\":") else { return nil }
+        let sidStart = sidRange.upperBound
+        guard let sidEnd = line[sidStart...].firstIndex(of: "\"") else { return nil }
+        let digits = line[pidRange.upperBound...].prefix(while: { $0.isNumber })
+        guard let pid = Int32(digits) else { return nil }
+        return (pid, String(line[sidStart..<sidEnd]))
+    }
 }
 
 extension GrokLog {
     /// Model and effort from `[models]` in `~/.grok/config.toml`. `/model`
     /// saves the default there, so this follows switches made in Grok too.
-    static func currentModel() -> (model: String?, effort: String?) {
+    static func currentModel() -> (model: String?, effort: String?, fast: Bool?) {
         let url = home.appendingPathComponent(".grok/config.toml")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return (nil, nil) }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return (nil, nil, nil) }
         var inModels = false
         var model: String?
         var effort: String?
+        var fast: Bool?
         for raw in text.split(separator: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("[") { inModels = line == "[models]"; continue }
@@ -101,10 +138,13 @@ extension GrokLog {
             let key = line[..<eq].trimmingCharacters(in: .whitespaces)
             let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            if key == "default" { model = value.components(separatedBy: "[").first }
+            if key == "default" {
+                model = value.components(separatedBy: "[").first
+                if value.contains("fast=true") { fast = true } else if value.contains("fast=false") { fast = false }
+            }
             if key == "default_reasoning_effort" { effort = value }
         }
-        return (model, effort)
+        return (model, effort, fast)
     }
 
     /// Models Grok offers, in its own order, from the list it caches.
@@ -126,7 +166,9 @@ extension GrokLog {
             guard let id = m["name"] as? String, id != "default",
                   m["supportsAgent"] as? Bool != false else { return nil }
             let name = (m["clientDisplayName"] as? String) ?? id
-            return AgentModels.Option(id: id, name: name)
+            let variants = (m["variants"] as? [[String: Any]]) ?? []
+            let fast = variants.contains { ($0["variantStringRepresentation"] as? String)?.contains("fast=true") == true }
+            return AgentModels.Option(id: id, name: name, supportsFast: fast)
         }
     }
 
@@ -166,9 +208,12 @@ struct AgentModels: Equatable {
     struct Option: Equatable {
         var id: String
         var name: String
+        var supportsFast = false
     }
     var model: String?
     var effort: String?
+    /// Grok's faster serving tier, when the model offers one.
+    var fast: Bool?
     var models: [Option]
     var efforts: [String]
 
@@ -176,7 +221,14 @@ struct AgentModels: Equatable {
         guard let model else { return "Model" }
         return models.first(where: { $0.id == model })?.name ?? model
     }
-    var effortName: String { effort.map { "\($0) effort" } ?? "Effort" }
+    var effortName: String {
+        let base = effort.map { "\($0) effort" } ?? "Effort"
+        return fast == true ? base + " · fast" : base
+    }
+
+    var modelSupportsFast: Bool {
+        models.first(where: { $0.id == model })?.supportsFast ?? false
+    }
 
     /// Re-read only when config.toml or the model cache changes on disk.
     private static var cached: (stamp: [Date?], value: AgentModels)?
@@ -191,7 +243,7 @@ struct AgentModels: Equatable {
         defer { lock.unlock() }
         if let cached, cached.stamp == stamp { return cached.value }
         let now = GrokLog.currentModel()
-        let value = AgentModels(model: now.model, effort: now.effort,
+        let value = AgentModels(model: now.model, effort: now.effort, fast: now.fast,
                                 models: GrokLog.models(), efforts: ["low", "medium", "high", "xhigh"])
         cached = (stamp, value)
         return value

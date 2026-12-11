@@ -2,14 +2,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "ClaudeTouchbar",
+    name: "Roost",
     platforms: [
         .macOS(.v12)
     ],
     targets: [
         .executableTarget(
-            name: "ClaudeTouchbar",
-            path: "Sources/ClaudeTouchbar"
+            name: "Roost",
+            path: "Sources/Roost"
         )
     ]
 )

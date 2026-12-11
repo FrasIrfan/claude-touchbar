@@ -2,7 +2,7 @@ import AppKit
 
 /// Private-but-stable Touch Bar hooks used by every Touch Bar customizer
 /// (Pock, MTMR, Muse…). All looked up at runtime; if any disappear in a
-/// future macOS, Claude Touchbar quietly does nothing instead of crashing.
+/// future macOS, Roost quietly does nothing instead of crashing.
 ///
 ///  - Control Strip item: a small icon in the right-hand Control Strip,
 ///    next to brightness/volume, that leaves the normal Touch Bar intact.

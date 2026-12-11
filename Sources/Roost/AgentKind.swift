@@ -2,7 +2,8 @@ import AppKit
 
 /// Which coding agent the Touch Bar is showing.
 /// Claude Code sessions are always `.claude`. T3 Code's focused thread picks
-/// the provider. The Cursor app itself shows `.cursor`.
+/// the provider. The Cursor app itself shows `.cursor`, and so does its agent
+/// chat, except with a Grok model, which shows `.grok`.
 enum AgentKind: Codable, Hashable {
     case claude
     case grok

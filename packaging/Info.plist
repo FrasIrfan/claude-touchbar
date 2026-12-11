@@ -3,23 +3,23 @@
 <plist version="1.0">
 <dict>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Claude Touchbar asks Terminal which command runs in the selected tab, to show the right agent on the Touch Bar.</string>
+	<string>Roost asks Terminal which command runs in the selected tab, to show the right agent on the Touch Bar.</string>
 	<key>CFBundleExecutable</key>
-	<string>ClaudeTouchbar</string>
+	<string>Roost</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.frasirfan.claudetouchbar</string>
+	<string>com.frasirfan.roost</string>
 	<key>CFBundleName</key>
-	<string>Claude Touchbar</string>
+	<string>Roost</string>
 	<key>CFBundleDisplayName</key>
-	<string>Claude Touchbar</string>
+	<string>Roost</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>LSUIElement</key>

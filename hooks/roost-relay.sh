@@ -1,13 +1,13 @@
 #!/bin/bash
-# Relays a hook payload (JSON on stdin) to the Claude Touchbar app's unix
+# Relays a hook payload (JSON on stdin) to the Roost app's unix
 # socket. Claude Code runs it, and so does Grok, which also reads
 # ~/.claude/settings.json. Exits 0 no matter what — a missing or stopped app
 # should never break your session.
 #
 # It runs on every tool call, so it starts as few processes as it can: bash
 # builtins only, plus nc. The terminal lookup is cached per parent process.
-DIR="$HOME/.claude-touchbar"
-SOCKET="$DIR/claude-touchbar.sock"
+DIR="$HOME/.roost"
+SOCKET="$DIR/roost.sock"
 
 # Read stdin without starting `cat`.
 IFS= read -r -d '' INPUT
@@ -20,7 +20,7 @@ INPUT="${INPUT%"${INPUT##*[![:space:]]}"}"
 start_app() {
   case "$INPUT" in *'"SessionStart"'*) ;; *) return ;; esac
   (
-    /usr/bin/open -g -b com.frasirfan.claudetouchbar || exit 0
+    /usr/bin/open -g -b com.frasirfan.roost || exit 0
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       sleep 0.25
       printf '%s' "$INPUT" | /usr/bin/nc -U -w 1 "$SOCKET" 2>/dev/null && exit 0

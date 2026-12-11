@@ -8,7 +8,7 @@ final class HookSocketServer {
     private let handler: (Data) -> Void
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
-    private let queue = DispatchQueue(label: "claude-touchbar.socket")
+    private let queue = DispatchQueue(label: "roost.socket")
 
     init(path: String, handler: @escaping (Data) -> Void) {
         self.path = path

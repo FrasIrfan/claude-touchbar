@@ -1,6 +1,6 @@
 import Foundation
 
-/// User-editable settings, loaded from ~/.claude-touchbar/config.json.
+/// User-editable settings, loaded from ~/.roost/config.json.
 /// Everything has a sensible default so the file is optional.
 struct Config: Decodable {
     /// Apps Claude Code may run in. Used to find where to type when the
@@ -28,11 +28,11 @@ struct Config: Decodable {
 
     static var directory: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude-touchbar", isDirectory: true)
+            .appendingPathComponent(".roost", isDirectory: true)
     }
 
     static var socketPath: String {
-        directory.appendingPathComponent("claude-touchbar.sock").path
+        directory.appendingPathComponent("roost.sock").path
     }
 
     static func load() -> Config {

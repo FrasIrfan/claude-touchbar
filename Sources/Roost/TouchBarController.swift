@@ -1,6 +1,6 @@
 import AppKit
 
-/// Owns Claude Touchbar's Touch Bar presence:
+/// Owns Roost's Touch Bar presence:
 ///
 ///   collapsed (default): your normal Touch Bar, plus the Claude critter in the
 ///                        Control Strip while a Claude session is alive.
@@ -82,6 +82,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         var tty: String?
         /// Where tapping the status takes you.
         var focus: Focus?
+        /// Cursor's agent chat: no keys of its own, so no key that types (an
+        /// Esc or Ctrl+C could land in a terminal panel and stop Claude there).
+        var readOnly = false
     }
 
     enum Focus: Equatable {
@@ -94,6 +97,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
     private var modeButton: NSButton?
     /// Shift+Tab sent: AppDelegate shows the next mode right away.
     var onCycleMode: (() -> Void)?
+    /// Our Esc went to a working Claude: the app checks whether it stopped it.
+    var onEscape: (() -> Void)?
     private var backgroundCount = 0
     private var backgroundNeedsYou = false
 
@@ -175,6 +180,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         // Items that come and go (detail, mode, compact) need a new layout.
         let layoutChanged = (extras.detail == nil) != (self.extras.detail == nil)
             || (extras.mode == nil) != (self.extras.mode == nil)
+            || extras.readOnly != self.extras.readOnly
             || Self.canCompact(extras) != Self.canCompact(self.extras)
         let extrasChanged = extras != self.extras
         self.extras = extras
@@ -473,7 +479,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
         if picker != .none { return [.back, .pickerTitle, .scrubber] }
         let detail: [NSTouchBarItem.Identifier] = extras.detail == nil ? [] : [.detail]
         // The switcher sits on the left, next to esc, under the left hand.
-        let left: [NSTouchBarItem.Identifier] = [.escKey]
+        let left: [NSTouchBarItem.Identifier] = (extras.readOnly ? [] : [.escKey])
             + (sessionChoices.count >= 2 ? [.sessionsButton] : []) + [.glyph, .status]
         let ring: [NSTouchBarItem.Identifier] = usage == nil ? [] : [.usageButton]
         if agent != .claude {
@@ -848,10 +854,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
 
     @objc private func pressEscape() {
         let grokStop = agent == .grok && status == .thinking
+        let claudeStop = agent == .claude && status == .thinking
         // The bar stays up over any app: send the key to the session's window.
-        withTerminalFrontmost {
+        let sent = withTerminalFrontmost {
             if grokStop { KeySender.tap(KeySender.cKey, flags: .maskControl) } else { KeySender.tap(KeySender.escape) }
         }
+        if sent && claudeStop { onEscape?() }
     }
 
     /// Shift+Tab: Claude's own key for the next permission mode.
@@ -991,7 +999,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate,
             ActivityLog.write("STOP: no Accessibility permission")
             KeySender.ensureTrusted()
             KeySender.openAccessibilitySettings()
-            statusLabel?.stringValue = "Allow Claude Touchbar in Accessibility"
+            statusLabel?.stringValue = "Allow Roost in Accessibility"
             Haptics.nudge(times: 3)
             return false
         }
@@ -1062,7 +1070,7 @@ final class OptionItemView: NSScrubberItemView {
     }
 }
 
-/// Small activity log at ~/.claude-touchbar/activity.log for troubleshooting taps.
+/// Small activity log at ~/.roost/activity.log for troubleshooting taps.
 enum ActivityLog {
     static let stamp = ISO8601DateFormatter()
 
@@ -1093,28 +1101,28 @@ enum Haptics {
 }
 
 private extension NSTouchBarItem.Identifier {
-    static let tray = Self("com.frasirfan.claudetouchbar.tray")
-    static let escKey = Self("com.frasirfan.claudetouchbar.esc")
-    static let glyph = Self("com.frasirfan.claudetouchbar.glyph")
-    static let status = Self("com.frasirfan.claudetouchbar.status")
-    static let modelButton = Self("com.frasirfan.claudetouchbar.model")
-    static let effortButton = Self("com.frasirfan.claudetouchbar.effort")
-    static let usageButton = Self("com.frasirfan.claudetouchbar.usage")
-    static let detail = Self("com.frasirfan.claudetouchbar.detail")
-    static let modeButton = Self("com.frasirfan.claudetouchbar.mode")
-    static let compactButton = Self("com.frasirfan.claudetouchbar.compact")
-    static let sessionsButton = Self("com.frasirfan.claudetouchbar.sessions")
-    static let usageTitle = Self("com.frasirfan.claudetouchbar.usage.title")
-    static let fiveHourMeter = Self("com.frasirfan.claudetouchbar.usage.five-hour")
-    static let weekMeter = Self("com.frasirfan.claudetouchbar.usage.week")
-    static let allowOnce = Self("com.frasirfan.claudetouchbar.permission.allow-once")
-    static let alwaysAllow = Self("com.frasirfan.claudetouchbar.permission.always-allow")
-    static let reject = Self("com.frasirfan.claudetouchbar.permission.reject")
-    static let back = Self("com.frasirfan.claudetouchbar.picker.back")
-    static let pickerTitle = Self("com.frasirfan.claudetouchbar.picker.title")
-    static let scrubber = Self("com.frasirfan.claudetouchbar.picker.scrubber")
+    static let tray = Self("com.frasirfan.roost.tray")
+    static let escKey = Self("com.frasirfan.roost.esc")
+    static let glyph = Self("com.frasirfan.roost.glyph")
+    static let status = Self("com.frasirfan.roost.status")
+    static let modelButton = Self("com.frasirfan.roost.model")
+    static let effortButton = Self("com.frasirfan.roost.effort")
+    static let usageButton = Self("com.frasirfan.roost.usage")
+    static let detail = Self("com.frasirfan.roost.detail")
+    static let modeButton = Self("com.frasirfan.roost.mode")
+    static let compactButton = Self("com.frasirfan.roost.compact")
+    static let sessionsButton = Self("com.frasirfan.roost.sessions")
+    static let usageTitle = Self("com.frasirfan.roost.usage.title")
+    static let fiveHourMeter = Self("com.frasirfan.roost.usage.five-hour")
+    static let weekMeter = Self("com.frasirfan.roost.usage.week")
+    static let allowOnce = Self("com.frasirfan.roost.permission.allow-once")
+    static let alwaysAllow = Self("com.frasirfan.roost.permission.always-allow")
+    static let reject = Self("com.frasirfan.roost.permission.reject")
+    static let back = Self("com.frasirfan.roost.picker.back")
+    static let pickerTitle = Self("com.frasirfan.roost.picker.title")
+    static let scrubber = Self("com.frasirfan.roost.picker.scrubber")
 }
 
 private extension NSUserInterfaceItemIdentifier {
-    static let option = Self("com.frasirfan.claudetouchbar.picker.option")
+    static let option = Self("com.frasirfan.roost.picker.option")
 }

@@ -1,6 +1,10 @@
 #!/bin/bash
 # Runs as root before the app is copied: quit a running copy and remove any
 # existing one, plus side folders left by an earlier install (see postinstall).
+# Roost was called Claude Touchbar up to 0.1: remove that app too, so nobody
+# ends up with both.
+pkill -x Roost 2>/dev/null || true
 pkill -x ClaudeTouchbar 2>/dev/null || true
+rm -rf "/Applications/Roost.app" "/Applications/Roost-"*.localized
 rm -rf "/Applications/Claude Touchbar.app" "/Applications/Claude Touchbar"*.localized
 exit 0

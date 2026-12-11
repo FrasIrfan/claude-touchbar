@@ -25,7 +25,7 @@ struct PlanUsage: Codable, Equatable {
     }
 
     /// Reads `status.rate_limits` from a forwarded status line payload:
-    /// `{"hook_event_name":"ClaudeTouchbarStatusLine","status":{…status line JSON…}}`.
+    /// `{"hook_event_name":"RoostStatusLine","status":{…status line JSON…}}`.
     /// Nil when there's no usage in it (API-key billing, or before Claude's
     /// first reply in a session).
     init?(statusLinePayload data: Data) {

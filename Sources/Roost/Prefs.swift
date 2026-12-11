@@ -26,6 +26,20 @@ enum Prefs {
         }
     }
 
+    /// Roost was called Claude Touchbar up to 0.1, with its own settings:
+    /// bring them over once.
+    static func carryOverFromClaudeTouchbar() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "carriedOverFromClaudeTouchbar") else { return }
+        let old = "com.frasirfan.claudetouchbar" as CFString
+        for key in Key.allCases where defaults.object(forKey: key.rawValue) == nil {
+            if let value = CFPreferencesCopyAppValue(key.rawValue as CFString, old) as? Bool {
+                defaults.set(value, forKey: key.rawValue)
+            }
+        }
+        defaults.set(true, forKey: "carriedOverFromClaudeTouchbar")
+    }
+
     static func get(_ key: Key) -> Bool {
         UserDefaults.standard.object(forKey: key.rawValue) as? Bool ?? key.defaultValue
     }

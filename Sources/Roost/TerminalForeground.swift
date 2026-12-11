@@ -14,7 +14,7 @@ enum TerminalForeground {
     }
 
     /// NSAppleScript isn't thread-safe: compile and run it on this queue only.
-    private static let queue = DispatchQueue(label: "claudetouchbar.terminal-foreground")
+    private static let queue = DispatchQueue(label: "roost.terminal-foreground")
     private static var script: NSAppleScript?
 
     static func command() -> Process_? {

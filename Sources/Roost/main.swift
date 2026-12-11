@@ -1,8 +1,8 @@
 import AppKit
 
 // Setup modes, used by the .pkg installer (and install.sh):
-//   ClaudeTouchbar --install-hooks     connect to Claude Code, start at login
-//   ClaudeTouchbar --uninstall-hooks   undo all of that
+//   Roost --install-hooks     connect to Claude Code, start at login
+//   Roost --uninstall-hooks   undo all of that
 let args = CommandLine.arguments
 if args.contains("--install-hooks") || args.contains("--uninstall-hooks") {
     do {
@@ -15,7 +15,7 @@ if args.contains("--install-hooks") || args.contains("--uninstall-hooks") {
         }
         exit(0)
     } catch {
-        FileHandle.standardError.write(Data("Claude Touchbar setup failed: \(error)\n".utf8))
+        FileHandle.standardError.write(Data("Roost setup failed: \(error)\n".utf8))
         exit(1)
     }
 }
